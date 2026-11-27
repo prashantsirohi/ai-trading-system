@@ -57,6 +57,7 @@ research = [
 
 [project.scripts]
 ai-trading-pipeline = "ai_trading_system.pipeline.orchestrator:main"
+ai-trading-evening-run = "ai_trading_system.pipeline.sync_supervisor:main"
 ai-trading-healthcheck = "ai_trading_system.interfaces.cli.healthcheck:main"
 ai-trading-publish-test = "ai_trading_system.pipeline.publish_test:main"
 ai-trading-daily = "ai_trading_system.pipeline.daily_pipeline:main"

@@ -436,7 +436,10 @@ Performance cohorts now require promoted, hash-verified producer evidence and `a
 
 `ai-trading-fundamentals-sync` is the unified Screener ingestion command. Its
 default `--statement-basis both` mode runs the independently resumable
-standalone and consolidated syncs, then refreshes score/trend readmodels once;
+standalone and consolidated syncs, then refreshes CSV score/trend readmodels
+and `fundamentals.duckdb` analytical readmodels (`company_growth_features`,
+`company_insight_tags`, `sector_earnings_leadership`, and valuation readmodels
+when OHLCV inputs exist) in one pass;
 explicit `standalone` and `consolidated` modes remain available for diagnostics
 and replay. The downloader verifies HTTP 200 before basis detection, records the
 rendered basis from the inverse page toggle, and keeps standalone and
@@ -1082,10 +1085,40 @@ tracker state, and post-execution paper-position scope. The optional
 `00_Daily_Review_Pilot` Sheets front page preserves annotations by exchange/symbol;
 its full hidden data and change log are untruncated. Failed/calendar-invalid
 packs preserve the last successful tab with its original session label.
+`00_Decision` also renders a read-only Data Sync Freshness strip at the top
+reporting OHLCV lag, NSE delivery lag, Screener symbols synced today / in
+72-hour cooldown, `market_intel` event age, and universe-refresh age.
 The CLI default is off; append `--daily-review-mode off` to the wrapper to disable
 this pilot. Disabling Final Review also requires disabling daily review.
 No rank, admission, lifecycle, execution or broker authority changes. See the
 [daily review contract](stages/daily_review.md).
+
+### Pre-pipeline Unified Auto-Sync Supervisor
+
+`ai-trading-evening-run` (or `./scripts/run_daily_shadow.sh --auto-sync` / `AUTO_SYNC=1`)
+runs a pre-pipeline sync supervisor (`ai_trading_system.pipeline.sync_supervisor`)
+before opening any deterministic pipeline stage:
+
+1. **Preflight auth & source health check:** verifies `DhanTokenManager.ensure_valid_token()`,
+   Screener Playwright session cookie validity, Google Sheets OAuth token refresh,
+   and `market_intel.duckdb` heartbeat/latest event timestamp. When manual intervention
+   is needed (and not suppressed by `--local-publish`), it sends one consolidated
+   Telegram alert without printing credentials.
+2. **Due-date universe maintenance:** when monthly/28-day cadence or pending retries are due
+   and no DuckDB writer lock is held, runs `universe_refresh --apply` with bounded
+   retries and degrades gracefully to the existing master universe if upstream throttles.
+3. **Event-driven + cadence-aware fundamentals sync:** queries `market_intel.duckdb`
+   for companies filing `results` announcements for priority sync, then runs a
+   time-boxed `--missing-current-results` batch (75 symbols default, 72-hour cooldown)
+   daily during results windows (10 Jan–20 Feb, 10 Apr–15 Jun, 10 Jul–20 Aug,
+   10 Oct–20 Nov) or weekly outside them, followed by a single-pass CSV and
+   `fundamentals.duckdb` readmodel refresh.
+
+Core pipeline stages remain offline and deterministic. Supervisor receipts are
+recorded under `$DATA_ROOT/stage_store/sync_supervisor/`. For hands-free macOS
+scheduling, `scripts/install_launchd_evening_run.sh` renders or installs a
+Mon–Fri `launchd` LaunchAgent (`com.aitradingsystem.evening_run`) targeting
+`scripts/run_daily_shadow.sh --auto-sync`.
 
 ## Where to go deeper
 

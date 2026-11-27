@@ -753,3 +753,140 @@ def test_bse_company_identifiers_keep_master_symbol(tmp_path):
             ],
         )
     assert screener_sync._load_company_identifiers(master) == {"VIPULORG": "530627"}
+
+
+def test_unified_sync_refreshes_analytical_duckdb_readmodels_once(monkeypatch, tmp_path: Path) -> None:
+    db_path = tmp_path / "screener_financials.db"
+    master_path = tmp_path / "masterdata.db"
+    duckdb_path = tmp_path / "fundamentals.duckdb"
+    ohlcv_path = tmp_path / "ohlcv.duckdb"
+    with sqlite3.connect(master_path) as conn:
+        conn.execute(
+            "CREATE TABLE symbols (symbol_id TEXT, nse_symbol TEXT, bse_symbol TEXT, exchange TEXT, sector TEXT, industry TEXT, mcap REAL)"
+        )
+        conn.execute("CREATE TABLE sector_mapping (industry TEXT, system_sector TEXT)")
+        conn.execute("INSERT INTO sector_mapping VALUES ('Industrials', 'Industrials')")
+        conn.execute(
+            "INSERT INTO symbols VALUES ('AAA', 'AAA', 'AAA', 'NSE', 'Industrials', 'Engineering', 2500.0)"
+        )
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            self.company_identifiers = {}
+
+        def fetch_company_data(self, symbol, *, statement_basis, **_kwargs):
+            return ScreenerFetchResult(
+                data={
+                    "metadata": {"face_value": 10, "market_cap_cr": 2500},
+                    "profit_loss": {
+                        "Sales": {"2024-03-31": 800, "2025-03-31": 1000, "2026-03-31": 1300},
+                        "Operating profit": {"2024-03-31": 120, "2025-03-31": 180, "2026-03-31": 260},
+                        "Net profit": {"2024-03-31": 70, "2025-03-31": 110, "2026-03-31": 170},
+                    },
+                    "quarters": {
+                        "Sales": {
+                            "2025-03-31": 300,
+                            "2025-06-30": 320,
+                            "2025-09-30": 340,
+                            "2025-12-31": 360,
+                            "2026-03-31": 420,
+                        },
+                        "Operating profit": {
+                            "2025-03-31": 60,
+                            "2025-06-30": 68,
+                            "2025-09-30": 72,
+                            "2025-12-31": 80,
+                            "2026-03-31": 105,
+                        },
+                        "Net profit": {
+                            "2025-03-31": 35,
+                            "2025-06-30": 40,
+                            "2025-09-30": 44,
+                            "2025-12-31": 50,
+                            "2026-03-31": 70,
+                        },
+                    },
+                    "balance_sheet": {
+                        "Equity Share Capital": {"2026-03-31": 100},
+                        "Reserves": {"2026-03-31": 900},
+                        "Borrowings": {"2026-03-31": 50},
+                        "Cash & Bank": {"2026-03-31": 80},
+                    },
+                    "cash_flow": {"Cash from Operating Activity": {"2026-03-31": 210}},
+                    "derived": {"Adjusted Equity Shares in Cr": {"2026-03-31": 10}},
+                },
+                export_path=tmp_path / f"{symbol}_{statement_basis}_screener.xlsx",
+                requested_basis=statement_basis,
+                detected_basis=statement_basis,
+            )
+
+        def excel_path(self, symbol, *, statement_basis):
+            return tmp_path / f"{symbol}_{statement_basis}_screener.xlsx"
+
+    monkeypatch.setattr(screener_sync, "ScreenerClient", FakeClient)
+    monkeypatch.setattr(screener_sync, "refresh_fundamental_readmodels", lambda *, db_path: None)
+    insight_calls: list[dict] = []
+    from ai_trading_system.domains.fundamentals import insight_readmodels as irm
+
+    orig_refresh = irm.refresh_fundamental_insight_readmodels
+
+    def wrapped_refresh(**kwargs):
+        insight_calls.append(kwargs)
+        return orig_refresh(**kwargs)
+
+    monkeypatch.setattr(irm, "refresh_fundamental_insight_readmodels", wrapped_refresh)
+
+    result = screener_sync.run_unified_sync(
+        statement_basis="both",
+        db_path=db_path,
+        master_db_path=master_path,
+        exports_dir=tmp_path / "exports",
+        fundamentals_duckdb_path=duckdb_path,
+        ohlcv_db_path=ohlcv_path,
+        allow_download=False,
+        refresh_readmodels=True,
+        refresh_insight_readmodels=True,
+        throttle_sec=0,
+    )
+
+    assert result["succeeded"] == 2
+    assert len(insight_calls) == 1
+    assert result["insight_readmodels"]["status"] == "completed"
+    import duckdb
+
+    with duckdb.connect(str(duckdb_path), read_only=True) as conn:
+        growth_count = conn.execute("SELECT COUNT(*) FROM company_growth_features WHERE symbol = 'AAA'").fetchone()[0]
+        tags_tables = conn.execute(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'company_insight_tags'"
+        ).fetchone()[0]
+    assert growth_count > 0
+    assert tags_tables == 1
+
+    # Opt-out flags skip insight readmodel refresh.
+    insight_calls.clear()
+    screener_sync.run_unified_sync(
+        statement_basis="both",
+        db_path=db_path,
+        master_db_path=master_path,
+        exports_dir=tmp_path / "exports",
+        fundamentals_duckdb_path=duckdb_path,
+        ohlcv_db_path=ohlcv_path,
+        allow_download=False,
+        refresh_readmodels=True,
+        refresh_insight_readmodels=False,
+        throttle_sec=0,
+    )
+    assert insight_calls == []
+    screener_sync.run_unified_sync(
+        statement_basis="both",
+        db_path=db_path,
+        master_db_path=master_path,
+        exports_dir=tmp_path / "exports",
+        fundamentals_duckdb_path=duckdb_path,
+        ohlcv_db_path=ohlcv_path,
+        allow_download=False,
+        refresh_readmodels=False,
+        refresh_insight_readmodels=True,
+        throttle_sec=0,
+    )
+    assert insight_calls == []

@@ -59,6 +59,7 @@ def run_unified_sync(
     if requested != BOTH_STATEMENT_BASES:
         return run_sync(statement_basis=normalize_statement_basis(requested), **kwargs)
     refresh_readmodels = bool(kwargs.pop("refresh_readmodels", True))
+    refresh_insight_readmodels = bool(kwargs.pop("refresh_insight_readmodels", True))
     progress = kwargs.get("progress")
     results: list[dict[str, int | str]] = []
     for index, basis in enumerate(SUPPORTED_STATEMENT_BASES):
@@ -69,10 +70,12 @@ def run_unified_sync(
             run_sync(
                 statement_basis=basis,
                 refresh_readmodels=False,
+                refresh_insight_readmodels=False,
                 **kwargs,
             )
         )
     succeeded = sum(int(result["succeeded"]) for result in results)
+    insight_summary: dict[str, object] = {"status": "skipped"}
     if refresh_readmodels:
         paths = get_domain_paths()
         resolved_db_path = Path(kwargs["db_path"]) if kwargs.get("db_path") is not None else paths.fundamentals_dir / "screener_financials.db"
@@ -80,6 +83,24 @@ def run_unified_sync(
             _emit(progress, f"Refreshing resolved fundamentals readmodels from {resolved_db_path}")
             refresh_fundamental_readmodels(db_path=resolved_db_path)
             _emit(progress, "Resolved readmodel refresh completed")
+            if refresh_insight_readmodels:
+                resolved_master_db_path = (
+                    Path(kwargs["master_db_path"])
+                    if kwargs.get("master_db_path") is not None
+                    else paths.master_db_path
+                )
+                resolved_fundamentals_db, resolved_ohlcv_db = _resolve_analytical_paths(
+                    resolved_db_path,
+                    fundamentals_duckdb_path=kwargs.get("fundamentals_duckdb_path"),
+                    ohlcv_db_path=kwargs.get("ohlcv_db_path"),
+                )
+                insight_summary = _refresh_analytical_readmodels(
+                    screener_db_path=resolved_db_path,
+                    fundamentals_duckdb_path=resolved_fundamentals_db,
+                    ohlcv_db_path=resolved_ohlcv_db,
+                    master_db_path=resolved_master_db_path,
+                    progress=progress,
+                )
     return {
         "sync_batch_id": ",".join(str(result["sync_batch_id"]) for result in results),
         "sync_batch_ids": [str(result["sync_batch_id"]) for result in results],
@@ -95,6 +116,7 @@ def run_unified_sync(
             "",
         ),
         "basis_results": results,
+        "insight_readmodels": insight_summary,
     }
 
 
@@ -109,6 +131,7 @@ def run_sync(
     allow_download: bool = False,
     throttle_sec: float = 2.0,
     refresh_readmodels: bool = True,
+    refresh_insight_readmodels: bool = True,
     missing_current_results: bool = False,
     missing_results_retry_cooldown_hours: float = DEFAULT_MISSING_RESULTS_RETRY_COOLDOWN_HOURS,
     as_of_date: str | None = None,
@@ -117,7 +140,8 @@ def run_sync(
     progress: Callable[[str], None] | None = None,
     valuation_migration_backup_dir: str | Path | None = None,
     fundamentals_duckdb_path: str | Path | None = None,
-) -> dict[str, int | str]:
+    ohlcv_db_path: str | Path | None = None,
+) -> dict[str, object]:
     requested_basis = normalize_statement_basis(statement_basis)
     if float(missing_results_retry_cooldown_hours) < 0:
         raise ValueError("missing_results_retry_cooldown_hours must be non-negative")
@@ -294,12 +318,12 @@ def run_sync(
             # The receipt still records the batch result if a legacy/fake store
             # cannot expose the resolved readmodel used for source hashing.
             source_versions = {}
-    receipt_db = (
-        Path(fundamentals_duckdb_path)
-        if fundamentals_duckdb_path
-        else resolved_db_path.with_name("fundamentals.duckdb")
+    resolved_fundamentals_db, resolved_ohlcv_db = _resolve_analytical_paths(
+        resolved_db_path,
+        fundamentals_duckdb_path=fundamentals_duckdb_path,
+        ohlcv_db_path=ohlcv_db_path,
     )
-    receipt_conn = connect_fundamentals_duckdb(receipt_db)
+    receipt_conn = connect_fundamentals_duckdb(resolved_fundamentals_db)
     try:
         record_sync_receipt(
             receipt_conn,
@@ -315,6 +339,15 @@ def run_sync(
         )
     finally:
         receipt_conn.close()
+    insight_summary: dict[str, object] = {"status": "skipped"}
+    if refresh_readmodels and refresh_insight_readmodels and succeeded:
+        insight_summary = _refresh_analytical_readmodels(
+            screener_db_path=resolved_db_path,
+            fundamentals_duckdb_path=resolved_fundamentals_db,
+            ohlcv_db_path=resolved_ohlcv_db,
+            master_db_path=resolved_master_db_path,
+            progress=progress,
+        )
     _emit(
         progress,
         f"Finished Screener sync sync_batch_id={batch_id} total={len(symbols)} "
@@ -336,6 +369,7 @@ def run_sync(
         "detected_standalone": detected_standalone,
         "detected_consolidated": detected_consolidated,
         "expected_report_date": resolved_expected_report_date or "",
+        "insight_readmodels": insight_summary,
     }
 
 
@@ -477,6 +511,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--throttle-sec", type=float, default=2.0)
     parser.add_argument("--no-refresh-readmodels", action="store_true")
     parser.add_argument(
+        "--no-refresh-insight-readmodels",
+        action="store_true",
+        help="Skip refreshing analytical readmodels in fundamentals.duckdb after sync.",
+    )
+    parser.add_argument(
         "--statement-basis-migration-backup-dir",
         "--valuation-migration-backup-dir",
         dest="valuation_migration_backup_dir",
@@ -499,6 +538,7 @@ def main() -> None:
             allow_download=args.allow_download,
             throttle_sec=args.throttle_sec,
             refresh_readmodels=not args.no_refresh_readmodels,
+            refresh_insight_readmodels=not (args.no_refresh_readmodels or args.no_refresh_insight_readmodels),
             missing_current_results=args.missing_current_results,
             missing_results_retry_cooldown_hours=args.missing_results_retry_cooldown_hours,
             as_of_date=args.as_of_date,
@@ -718,6 +758,76 @@ def _parse_date(value: str | date) -> date:
 def _symbol_from_export_path(path: Path) -> str:
     stem = path.name.removesuffix("_screener.xlsx")
     return stem.removesuffix("_consolidated").upper()
+
+
+def _resolve_analytical_paths(
+    resolved_db_path: Path,
+    *,
+    fundamentals_duckdb_path: str | Path | None = None,
+    ohlcv_db_path: str | Path | None = None,
+) -> tuple[Path, Path]:
+    paths = get_domain_paths()
+    try:
+        under_data_root = resolved_db_path.resolve().is_relative_to(paths.root_dir.resolve())
+    except OSError:
+        under_data_root = False
+    if fundamentals_duckdb_path is not None:
+        resolved_fundamentals = Path(fundamentals_duckdb_path)
+    elif under_data_root:
+        resolved_fundamentals = default_fundamentals_duckdb_path()
+    else:
+        resolved_fundamentals = resolved_db_path.with_name("fundamentals.duckdb")
+    if ohlcv_db_path is not None:
+        resolved_ohlcv = Path(ohlcv_db_path)
+    elif under_data_root:
+        resolved_ohlcv = paths.ohlcv_db_path
+    else:
+        resolved_ohlcv = resolved_db_path.with_name("ohlcv.duckdb")
+    return resolved_fundamentals, resolved_ohlcv
+
+
+def _screener_db_has_financials(screener_db_path: Path) -> bool:
+    if not screener_db_path.exists() or screener_db_path.stat().st_size == 0:
+        return False
+    try:
+        conn = sqlite3.connect(f"{screener_db_path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            table_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'screener_financials'"
+            ).fetchone()
+            if not table_exists:
+                return False
+            row = conn.execute("SELECT 1 FROM screener_financials LIMIT 1").fetchone()
+            return row is not None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def _refresh_analytical_readmodels(
+    *,
+    screener_db_path: Path,
+    fundamentals_duckdb_path: Path,
+    ohlcv_db_path: Path,
+    master_db_path: Path,
+    progress: Callable[[str], None] | None = None,
+) -> dict[str, object]:
+    if not _screener_db_has_financials(screener_db_path):
+        return {"status": "skipped_empty_store"}
+    from ai_trading_system.domains.fundamentals.insight_readmodels import (
+        refresh_fundamental_insight_readmodels,
+    )
+
+    _emit(progress, f"Refreshing analytical fundamentals readmodels in {fundamentals_duckdb_path}")
+    summary = refresh_fundamental_insight_readmodels(
+        screener_db_path=screener_db_path,
+        fundamentals_db_path=fundamentals_duckdb_path,
+        ohlcv_db_path=ohlcv_db_path,
+        master_db_path=master_db_path,
+    )
+    _emit(progress, "Analytical fundamentals readmodel refresh completed")
+    return summary
 
 
 def _emit(progress: Callable[[str], None] | None, message: str) -> None:

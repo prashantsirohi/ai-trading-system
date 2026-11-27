@@ -177,6 +177,7 @@ class PublishStage:
         self._attach_final_review_pilot_data(context, datasets)
         self._attach_daily_review_data(context, datasets)
         self._attach_breakout_pattern_review(context, datasets)
+        self._attach_sync_freshness(context, datasets)
         self._attach_decision_bundle(context, datasets)
         ranked_df = datasets.get("ranked_signals", pd.DataFrame())
 
@@ -637,6 +638,19 @@ class PublishStage:
         except Exception as exc:
             state.update(reason=str(exc))
 
+    def _attach_sync_freshness(self, context: StageContext, datasets: Dict[str, Any]) -> None:
+        """Read-only data-sync freshness strip for ``00_Decision`` and local summaries."""
+        try:
+            from ai_trading_system.domains.publish.sync_freshness import collect_sync_freshness
+
+            datasets["sync_freshness"] = collect_sync_freshness(
+                project_root=context.project_root,
+                run_date=context.run_date,
+                data_domain=context.params.get("data_domain", "operational"),
+            )
+        except Exception:
+            datasets["sync_freshness"] = None
+
     def _attach_queue_evidence(self, context: StageContext, datasets: Dict[str, Any]) -> None:
         """Optional outcome-by-queue scoreboard; absence leaves the tab saying so."""
         datasets["decision_queue_evidence"] = None
@@ -903,6 +917,7 @@ class PublishStage:
             "report_id": f"local-{context.run_id}",
             "trust_status": datasets.get("publish_trust_status", "unknown"),
             "watchlist_digest": str(watchlist_path),
+            "sync_freshness": (datasets.get("sync_freshness") or {}).get("strip"),
         }
 
     def _publish_daily_review(self, context, rank_artifact, datasets):
@@ -914,9 +929,16 @@ class PublishStage:
     def _publish_decision(self, context, rank_artifact, datasets):
         from ai_trading_system.domains.publish.channels.decision import publish_decision
 
-        return publish_decision(datasets["daily_review_rows"], datasets["daily_review_changes"],
-                                datasets["daily_review_summary"], datasets.get("dashboard_payload") or {},
-                                datasets.get("decision_queue_evidence"), run_id=context.run_id, run_date=context.run_date)
+        return publish_decision(
+            datasets["daily_review_rows"],
+            datasets["daily_review_changes"],
+            datasets["daily_review_summary"],
+            datasets.get("dashboard_payload") or {},
+            datasets.get("decision_queue_evidence"),
+            run_id=context.run_id,
+            run_date=context.run_date,
+            sync_freshness=datasets.get("sync_freshness"),
+        )
 
     def _publish_breakout_pattern_review(self, context, rank_artifact, datasets):
         from ai_trading_system.domains.publish.channels.google_sheets import publish_breakout_pattern_review

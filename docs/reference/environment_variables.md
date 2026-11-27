@@ -105,5 +105,6 @@ apply) and `UNIVERSE_REFRESH_CADENCE` (`monthly` default or
 `28-days`). Export acquisition reuses `SCREENER_USERNAME` and
 `SCREENER_PASSWORD`. Paths resolve through the normal domain helpers.
 `run_daily_shadow.sh` forces `UNIVERSE_REFRESH_ENABLED=0` for its pipeline
-invocation. Its optional `RUN_DATE` is a calendar-validated completed NSE session;
+invocation. Set `AUTO_SYNC=1` (or pass `--auto-sync`) to run the pre-pipeline
+sync supervisor before the shadow pipeline. Its optional `RUN_DATE` is a calendar-validated completed NSE session;
 the default resolves the latest scheduled session closed by 15:30 IST.

@@ -178,7 +178,10 @@ lane agreement is a count of independent memberships. The verdict is `NO NEW
 BUYS` when `new_buys_allowed` is false, `CAUTION` when data trust is not
 `trusted`, the review is not `complete`, or market data is missing, else `GO`.
 The tab is fully generated and holds no operator input; notes stay on
-`00_Daily_Review_Pilot`. Its outcome-evidence section reads an optional
+`00_Daily_Review_Pilot`. Its top summary also renders a read-only Data Sync
+Freshness strip (`domains/publish/sync_freshness.py`) reporting OHLCV/delivery
+lag, Screener symbols synced today / in 72-hour cooldown, `market_intel` event
+age, and universe-refresh age. Its outcome-evidence section reads an optional
 `reports/daily_review_outcomes/queue_scoreboard.csv` produced by
 `python -m ai_trading_system.research.daily_review_outcomes`; when absent the
 tab states that no queue is validated. Source:

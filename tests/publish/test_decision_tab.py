@@ -97,3 +97,26 @@ def test_format_requests_color_banner_and_freeze():
     banner = reqs[3]["repeatCell"]["cell"]["userEnteredFormat"]["backgroundColor"]
     assert banner["red"] > banner["green"]
     assert reqs[1]["updateSheetProperties"]["properties"]["index"] == 0
+
+
+def test_decision_grid_renders_sync_freshness_strip_when_provided():
+    rows, changes = _frames()
+    freshness = {
+        "strip": "OHLCV: 0d | Delivery: 0d | Screener Synced Today: 18 (Cooldown: 42) | Events: 2h ago | Universe Refresh: 11d ago"
+    }
+    grid, marks, _ = decision.build_decision_grid(
+        rows,
+        changes,
+        {"status": "complete", "calendar": {"status": "PASS"}},
+        {"summary": {"new_buys_allowed": True, "data_trust_status": "trusted"}},
+        None,
+        run_id="r1",
+        run_date="2026-11-27",
+        sync_freshness=freshness,
+    )
+    assert grid[4] == ["Sync Freshness", freshness["strip"]]
+    assert marks["freshness_row"] == 4
+    assert len(marks["sections"]) == 6
+    reqs = decision.format_requests(7, marks, "GO", len(grid))
+    assert reqs[1]["updateSheetProperties"]["properties"]["index"] == 0
+    assert reqs[3]["repeatCell"]["cell"]["userEnteredFormat"]["backgroundColor"]["green"] > 0.9

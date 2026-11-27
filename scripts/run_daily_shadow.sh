@@ -9,10 +9,12 @@
 #   verbatim, so your normal routine still surfaces real pipeline failures.
 #
 # Usage:
-#   scripts/run_daily_shadow.sh [extra ai-trading-pipeline args...]
+#   scripts/run_daily_shadow.sh [--auto-sync] [extra ai-trading-pipeline args...]
 #   RUN_DATE=2026-09-29 scripts/run_daily_shadow.sh --local-publish
 #
 # Env overrides:
+#   AUTO_SYNC              set to 1 to run pre-pipeline sync supervisor before
+#                          launching the pipeline (equivalent to --auto-sync).
 #   RUN_DATE               explicit completed NSE session (YYYY-MM-DD); default
 #                          latest scheduled session closed by 15:30 IST.
 #   RUN_ID                 pinned run id. If unset, a plain re-run auto-resumes
@@ -32,11 +34,32 @@ if [[ ! -x "$PY" ]]; then
 fi
 
 export PYTHONPATH="$REPO/src${PYTHONPATH:+:$PYTHONPATH}"
+DO_AUTO_SYNC=0
+if [[ "${AUTO_SYNC:-0}" == "1" ]]; then
+  DO_AUTO_SYNC=1
+fi
+SYNC_ONLY=0
+IS_LOCAL_PUBLISH=0
+PIPELINE_ARGS=()
 for arg in "$@"; do
   case "$arg" in
     --run-date|--run-date=*)
       echo "[daily-shadow] use RUN_DATE for an explicit session; --run-date would bypass calendar validation" >&2
       exit 2
+      ;;
+    --auto-sync)
+      DO_AUTO_SYNC=1
+      ;;
+    --sync-only)
+      DO_AUTO_SYNC=1
+      SYNC_ONLY=1
+      ;;
+    --local-publish)
+      IS_LOCAL_PUBLISH=1
+      PIPELINE_ARGS+=("$arg")
+      ;;
+    *)
+      PIPELINE_ARGS+=("$arg")
       ;;
   esac
 done
@@ -95,6 +118,26 @@ trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
 
 echo "[daily-shadow] run_id=$RUN_ID  run_date=$RUN_DATE  workers=$WORKERS  ($RESUME_NOTE)"
 
+# 3b. Optional pre-pipeline Auto-Sync Supervisor (preflight auth/health, due
+#     universe refresh, filing-triggered + cadence Screener fundamentals sync).
+if [[ "$DO_AUTO_SYNC" -eq 1 || "$SYNC_ONLY" -eq 1 ]]; then
+  echo "[daily-shadow] running pre-pipeline sync supervisor for session=$RUN_DATE"
+  SYNC_ARGS=(--sync-only --project-root "$REPO" --decision-session "$RUN_DATE")
+  if [[ "$IS_LOCAL_PUBLISH" -eq 1 ]]; then
+    SYNC_ARGS+=(--local-publish)
+  fi
+  "$PY" -m ai_trading_system.pipeline.sync_supervisor "${SYNC_ARGS[@]}"
+  SYNC_RC=$?
+  if [[ "$SYNC_RC" -ne 0 ]]; then
+    echo "[daily-shadow] pre-pipeline sync supervisor failed with exit=$SYNC_RC — aborting" >&2
+    exit "$SYNC_RC"
+  fi
+  if [[ "$SYNC_ONLY" -eq 1 ]]; then
+    echo "[daily-shadow] --sync-only completed cleanly"
+    exit 0
+  fi
+fi
+
 # 4. Full production pipeline + shadow flags. Default --stages, so the
 #    orchestrator auto-injects weekly_stage, pattern_lane_scan, scan_router and
 #    fundamental_discovery before opportunities around the normal
@@ -110,7 +153,7 @@ UNIVERSE_REFRESH_ENABLED=0 "$PY" -m ai_trading_system.pipeline.orchestrator \
   --opportunity-scan-routing-mode shadow \
   --pattern-lane-scan-mode shadow \
   --pattern-lane-scan-workers "$WORKERS" \
-  "$@"
+  ${PIPELINE_ARGS[@]+"${PIPELINE_ARGS[@]}"}
 PIPELINE_RC=$?
 echo "[daily-shadow] pipeline exit=$PIPELINE_RC"
 

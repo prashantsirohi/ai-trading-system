@@ -130,7 +130,10 @@ Skip path: when the scores CSV is missing, the stage writes only `fundamental_su
   standalone-only and cooling-down symbols.
 - The unified command defaults to `--statement-basis both`: it resumes the
   standalone and consolidated ledgers independently and refreshes resolved
-  score/trend readmodels once after both passes. A consolidated request that
+  CSV score/trend readmodels and `fundamentals.duckdb` analytical readmodels
+  (`company_growth_features`, `company_insight_tags`, `sector_earnings_leadership`,
+  and valuation readmodels when OHLCV inputs exist) once after both passes;
+  pass `--no-refresh-insight-readmodels` to skip the DuckDB refresh. A consolidated request that
   renders standalone remains a terminal standalone-only classification and is
   excluded from consolidated missing-results retries as well as ordinary sync.
 - `screener_sync_batch` records whether missing-results mode was used, its

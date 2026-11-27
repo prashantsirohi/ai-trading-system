@@ -66,3 +66,83 @@ def test_review_form_preserves_notes_and_pipeline_exit(tmp_path, pipeline_rc):
     assert run().returncode == pipeline_rc
     assert len(list(out.glob('operator_review_*.md'))) == 2
     assert form.read_bytes() == before
+
+
+def test_auto_sync_runs_before_pipeline_and_strips_wrapper_flags(tmp_path):
+    scripts = tmp_path / 'scripts'
+    scripts.mkdir()
+    source = Path(__file__).resolve().parents[2] / 'scripts/run_daily_shadow.sh'
+    shutil.copy2(source, scripts / source.name)
+    log_file = tmp_path / 'calls.log'
+    interpreter = tmp_path / '.venv/bin/python'
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_text(
+        f'#!{sys.executable}\n'
+        'import os, sys\n'
+        'if sys.argv[1:2] == ["-m"]:\n'
+        '    with open(os.environ["TEST_CALL_LOG"], "a") as fh:\n'
+        '        fh.write(" ".join(sys.argv[2:]) + "\\n")\n'
+        '    if sys.argv[2].endswith("resolve_shadow_session"):\n'
+        '        print(os.environ["RUN_DATE"])\n'
+        '        sys.exit(0)\n'
+        '    if sys.argv[2].endswith("sync_supervisor"):\n'
+        '        sys.exit(int(os.environ.get("TEST_SYNC_RC", "0")))\n'
+        '    if sys.argv[2].endswith("pipeline.orchestrator"):\n'
+        '        assert "--auto-sync" not in sys.argv\n'
+        '        assert "--sync-only" not in sys.argv\n'
+        '        sys.exit(0)\n'
+        '    sys.exit(0)\n'
+        'os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n'
+    )
+    interpreter.chmod(0o755)
+    env = {
+        **os.environ,
+        'RUN_ID': 'auto-sync-run-1',
+        'RUN_DATE': '2026-11-27',
+        'TMPDIR': str(tmp_path),
+        'TEST_CALL_LOG': str(log_file),
+    }
+
+    res = subprocess.run(
+        ['bash', str(scripts / source.name), '--auto-sync', '--local-publish'],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert res.returncode == 0, res.stderr
+    calls = log_file.read_text().splitlines()
+    sync_idx = next(i for i, line in enumerate(calls) if 'sync_supervisor' in line)
+    orch_idx = next(i for i, line in enumerate(calls) if 'pipeline.orchestrator' in line)
+    assert sync_idx < orch_idx
+    assert '--sync-only' in calls[sync_idx]
+    assert '--local-publish' in calls[sync_idx]
+    assert '--local-publish' in calls[orch_idx]
+
+    # --sync-only exits after sync_supervisor without launching orchestrator.
+    log_file.unlink()
+    only = subprocess.run(
+        ['bash', str(scripts / source.name), '--sync-only'],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert only.returncode == 0, only.stderr
+    only_calls = log_file.read_text().splitlines()
+    assert any('sync_supervisor' in line for line in only_calls)
+    assert not any('pipeline.orchestrator' in line for line in only_calls)
+
+    # Non-zero sync_supervisor aborts before launching orchestrator.
+    log_file.unlink()
+    env_fail = {**env, 'TEST_SYNC_RC': '3'}
+    failed = subprocess.run(
+        ['bash', str(scripts / source.name), '--auto-sync'],
+        env=env_fail,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert failed.returncode == 3
+    fail_calls = log_file.read_text().splitlines()
+    assert not any('pipeline.orchestrator' in line for line in fail_calls)

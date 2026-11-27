@@ -10,12 +10,15 @@ from __future__ import annotations
 
 from urllib.parse import quote
 
+from typing import Any
+
 import pandas as pd
 
 from ai_trading_system.domains.opportunities.daily_review import POLICY, strings
 from ai_trading_system.domains.publish.channels.google_sheets_manager import (
     GoogleSheetsManager,
 )
+from ai_trading_system.domains.publish.sync_freshness import format_sync_freshness_strip
 
 SHEET = "00_Decision"
 COLUMNS = 9
@@ -98,6 +101,7 @@ def build_decision_grid(
     *,
     run_id: str,
     run_date: str,
+    sync_freshness: dict[str, Any] | None = None,
 ):
     """Return (grid, marks, verdict). ``marks`` holds row indexes for formatting."""
     state, why = verdict(payload or {}, summary)
@@ -119,6 +123,10 @@ def build_decision_grid(
             "Run", run_id,
         ],
     ]
+    if sync_freshness:
+        strip = str(sync_freshness.get("strip") or format_sync_freshness_strip(sync_freshness))
+        marks["freshness_row"] = len(grid)
+        grid.append(["Sync Freshness", strip])
     rows = rows.copy()
     rows["_p"] = pd.to_numeric(rows["priority"], errors="coerce")
     rows = rows.sort_values("_p", kind="stable")
@@ -248,11 +256,33 @@ def format_requests(sheet_id: int, marks: dict, state: str, n_rows: int) -> list
     ]
     requests += [fmt(r, r + 1, (0.10, 0.20, 0.30), white=True) for r in marks["sections"]]
     requests += [fmt(r, r + 1, (0.88, 0.90, 0.93)) for r in marks["headers"]]
+    if "freshness_row" in marks:
+        fr = int(marks["freshness_row"])
+        requests.append(fmt(fr, fr + 1, (0.94, 0.96, 0.98), bold=False))
     return requests
 
 
-def publish_decision(rows, changes, summary, payload, evidence, *, run_id: str, run_date: str):
-    grid, marks, state = build_decision_grid(rows, changes, summary, payload, evidence, run_id=run_id, run_date=run_date)
+def publish_decision(
+    rows,
+    changes,
+    summary,
+    payload,
+    evidence,
+    *,
+    run_id: str,
+    run_date: str,
+    sync_freshness: dict[str, Any] | None = None,
+):
+    grid, marks, state = build_decision_grid(
+        rows,
+        changes,
+        summary,
+        payload,
+        evidence,
+        run_id=run_id,
+        run_date=run_date,
+        sync_freshness=sync_freshness,
+    )
     manager = GoogleSheetsManager()
     if not manager.open_spreadsheet():
         raise RuntimeError("Could not authenticate decision workbook")
