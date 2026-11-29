@@ -6,9 +6,18 @@
   <string>com.aitradingsystem.evening_run</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/bash</string>
-    <string>__REPO_ROOT__/scripts/run_daily_shadow.sh</string>
-    <string>--auto-sync</string>
+    <string>__REPO_ROOT__/.venv/bin/python</string>
+    <string>-m</string>
+    <string>ai_trading_system.pipeline.sync_supervisor</string>
+    <string>--catchup</string>
+    <string>--project-root</string>
+    <string>__REPO_ROOT__</string>
+    <string>--earliest-hour</string>
+    <string>__HOUR__</string>
+    <string>--earliest-minute</string>
+    <string>__MINUTE__</string>
+    <string>--wait-seconds</string>
+    <string>__WAIT_SECONDS__</string>
   </array>
   <key>WorkingDirectory</key>
   <string>__REPO_ROOT__</string>
@@ -16,6 +25,8 @@
   <dict>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>PYTHONPATH</key>
+    <string>__REPO_ROOT__/src</string>
     <key>AUTO_SYNC</key>
     <string>1</string>
   </dict>
@@ -62,11 +73,13 @@
       <integer>__MINUTE__</integer>
     </dict>
   </array>
+  <key>StartInterval</key>
+  <integer>__INTERVAL__</integer>
   <key>StandardOutPath</key>
   <string>__LOGS_DIR__/launchd_evening_run.out.log</string>
   <key>StandardErrorPath</key>
   <string>__LOGS_DIR__/launchd_evening_run.err.log</string>
   <key>RunAtLoad</key>
-  <false/>
+  <true/>
 </dict>
 </plist>

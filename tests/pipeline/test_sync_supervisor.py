@@ -380,3 +380,213 @@ def test_run_sync_supervisor_writes_receipts_and_honors_dry_run(monkeypatch, tmp
     assert latest.exists()
     assert apply_receipt["receipt_path"] == str(latest)
     assert len(list((data_root / "stage_store" / "sync_supervisor" / "runs").glob("*.json"))) == 1
+
+
+def test_resolve_catchup_eligible_session_across_times_and_holidays(tmp_path: Path) -> None:
+    master_db = tmp_path / "masterdata.db"
+    _create_master_db(master_db)
+    with sqlite3.connect(master_db) as conn:
+        # 2026-11-27 is Friday; 2026-11-26 is Thursday
+        conn.execute("INSERT INTO nse_holidays VALUES ('2026-11-26')")
+
+    ist = sync_supervisor.IST
+    # 1) Pre-close Friday 14:00 -> Thursday was a holiday -> Wednesday Nov 25
+    assert (
+        sync_supervisor.resolve_catchup_eligible_session(
+            master_db_path=master_db,
+            now=datetime(2026, 11, 27, 14, 0, tzinfo=ist),
+        )
+        == date(2026, 11, 25)
+    )
+    # 2) Post-close Friday 16:00 (before 18:15 bhavcopy readiness) -> still prior session Nov 25
+    assert (
+        sync_supervisor.resolve_catchup_eligible_session(
+            master_db_path=master_db,
+            now=datetime(2026, 11, 27, 16, 0, tzinfo=ist),
+        )
+        == date(2026, 11, 25)
+    )
+    # 3) Post-18:15 Friday 19:00 -> Friday Nov 27 is eligible
+    assert (
+        sync_supervisor.resolve_catchup_eligible_session(
+            master_db_path=master_db,
+            now=datetime(2026, 11, 27, 19, 0, tzinfo=ist),
+        )
+        == date(2026, 11, 27)
+    )
+    # 4) Saturday morning 09:30 after missed Friday -> Friday Nov 27 is eligible
+    assert (
+        sync_supervisor.resolve_catchup_eligible_session(
+            master_db_path=master_db,
+            now=datetime(2026, 11, 28, 9, 30, tzinfo=ist),
+        )
+        == date(2026, 11, 27)
+    )
+
+
+def test_wait_for_runtime_readiness_polls_and_times_out(monkeypatch, tmp_path: Path) -> None:
+    repo, _ = _make_repo(tmp_path)
+    missing_root = tmp_path / "unmounted_drive"
+    monkeypatch.setenv("DATA_ROOT", str(missing_root))
+
+    sleeps: list[float] = []
+
+    def mount_on_second_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        missing_root.mkdir(parents=True, exist_ok=True)
+
+    res_ok = sync_supervisor.wait_for_runtime_readiness(
+        project_root=repo,
+        wait_seconds=10.0,
+        poll_interval_sec=1.0,
+        sleep_fn=mount_on_second_sleep,
+        resolver_fn=lambda *_a: [("ok",)],
+    )
+    assert res_ok == {"ready": True, "attempts": 2}
+    assert len(sleeps) == 1
+
+    # Network failure times out cleanly without raising
+    def always_offline(*_a):
+        raise OSError("network down")
+
+    res_offline = sync_supervisor.wait_for_runtime_readiness(
+        project_root=repo,
+        wait_seconds=0.0,
+        poll_interval_sec=0.1,
+        sleep_fn=lambda _s: None,
+        resolver_fn=always_offline,
+    )
+    assert res_offline["ready"] is False
+    assert res_offline["reason"] == "network_unavailable"
+
+
+def test_evaluate_catchup_decision_and_outcome_tracking(monkeypatch, tmp_path: Path) -> None:
+    repo, data_root = _make_repo(tmp_path)
+    monkeypatch.setenv("DATA_ROOT", str(data_root))
+    _create_master_db(data_root / "masterdata.db")
+    ist = sync_supervisor.IST
+    friday_evening = datetime(2026, 11, 27, 20, 0, tzinfo=ist)
+
+    # 1) No runs yet -> catchup_due
+    d1 = sync_supervisor.evaluate_catchup_decision(project_root=repo, now=friday_evening)
+    assert d1["should_run"] is True
+    assert d1["eligible_session"] == "2026-11-27"
+
+    # 2) Record failure -> within retry_cooldown -> skips
+    state_path = data_root / "stage_store" / "sync_supervisor" / "catchup_state.json"
+    sync_supervisor.record_catchup_outcome(
+        state_path,
+        session="2026-11-27",
+        succeeded=False,
+        exit_code=1,
+        now=friday_evening,
+    )
+    d2 = sync_supervisor.evaluate_catchup_decision(
+        project_root=repo,
+        now=friday_evening + timedelta(minutes=15),
+        retry_cooldown_minutes=60.0,
+    )
+    assert d2["should_run"] is False
+    assert d2["reason"] == "retry_cooldown"
+
+    # 3) After cooldown, still due until max attempts reached
+    d3 = sync_supervisor.evaluate_catchup_decision(
+        project_root=repo,
+        now=friday_evening + timedelta(minutes=90),
+        retry_cooldown_minutes=60.0,
+        max_attempts_per_session=3,
+    )
+    assert d3["should_run"] is True
+
+    # 4) Completed in control_plane.duckdb -> already_completed
+    with duckdb.connect(str(data_root / "control_plane.duckdb")) as conn:
+        conn.execute("CREATE TABLE pipeline_run (run_id VARCHAR, run_date DATE, status VARCHAR)")
+        conn.execute("INSERT INTO pipeline_run VALUES ('shadow-1', DATE '2026-11-27', 'completed')")
+
+    d4 = sync_supervisor.evaluate_catchup_decision(project_root=repo, now=friday_evening)
+    assert d4["should_run"] is False
+    assert d4["reason"] == "already_completed"
+    assert d4["completion_source"] == "control_plane_completed"
+
+
+def test_catchup_cli_dry_run_exits_zero(monkeypatch, tmp_path: Path, capsys) -> None:
+    repo, data_root = _make_repo(tmp_path)
+    monkeypatch.setenv("DATA_ROOT", str(data_root))
+    _create_master_db(data_root / "masterdata.db")
+
+    rc = sync_supervisor.main(
+        [
+            "--catchup",
+            "--dry-run",
+            "--project-root",
+            str(repo),
+            "--today",
+            "2026-11-27",
+            "--wait-seconds",
+            "0",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "would_run"
+    assert out["eligible_session"] == "2026-11-27"
+
+
+def test_format_human_surfaces_universe_and_fundamentals_errors() -> None:
+    rendered = sync_supervisor._format_human(
+        {
+            "status": "degraded",
+            "decision_session": "2026-11-27",
+            "dry_run": False,
+            "preflight": {"checks": {}},
+            "universe_maintenance": {
+                "status": "degraded_error",
+                "updated_symbols": [],
+                "error": "ValueError: Refresh date precedes last successful refresh",
+            },
+            "fundamentals_sync": {
+                "status": "degraded",
+                "filing_priority": {},
+                "window_sweep": {},
+                "readmodels_refresh": {},
+                "errors": ["window_sweep: RuntimeError: rate limited"],
+            },
+        }
+    )
+    assert "ValueError: Refresh date precedes last successful refresh" in rendered
+    assert "window_sweep: RuntimeError: rate limited" in rendered
+
+
+def test_supervisor_lock_blocks_overlapping_sync_only_and_skips_catchup(monkeypatch, tmp_path: Path, capsys) -> None:
+    repo, data_root = _make_repo(tmp_path)
+    monkeypatch.setenv("DATA_ROOT", str(data_root))
+    _create_master_db(data_root / "masterdata.db")
+    lock_path = data_root / "stage_store" / "sync_supervisor" / "supervisor.lock"
+
+    import fcntl
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            rc_sync = sync_supervisor.main(
+                ["--sync-only", "--project-root", str(repo), "--today", "2026-11-27"]
+            )
+            assert rc_sync == 1
+            assert "already running" in capsys.readouterr().err
+
+            rc_catchup = sync_supervisor.main(
+                [
+                    "--catchup",
+                    "--project-root",
+                    str(repo),
+                    "--today",
+                    "2026-11-27",
+                    "--wait-seconds",
+                    "0",
+                ]
+            )
+            assert rc_catchup == 0
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)

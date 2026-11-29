@@ -1,4 +1,5 @@
 import os
+import tempfile
 import zipfile
 import io
 from datetime import datetime, timedelta
@@ -63,19 +64,20 @@ class NSECollector:
         }
         self.session.headers.update(headers)
 
-    def get_bhavcopy(self, date: Optional[str] = None) -> pd.DataFrame:
+    def get_bhavcopy(self, date: Optional[str] = None, *, force_refresh: bool = False) -> pd.DataFrame:
         """
         Download NSE bhavcopy for a given date.
         
         Args:
             date: Date in YYYY-MM-DD format. If None, uses previous trading day.
+            force_refresh: Ignore any cached local file and re-download from NSE.
         """
         if date is None:
             date = self._get_previous_trading_day()
 
         try:
             local_path = self._local_bhavcopy_path(date)
-            if os.path.exists(local_path):
+            if not force_refresh and os.path.exists(local_path):
                 df = pd.read_csv(local_path)
                 if not df.empty:
                     logger.info(f"Loaded bhavcopy from local archive for {date}: {local_path}")
@@ -91,7 +93,17 @@ class NSECollector:
                     df = self._read_bhavcopy_response(response)
                     if not df.empty:
                         os.makedirs(self.data_dir, exist_ok=True)
-                        df.to_csv(local_path, index=False)
+                        fd, tmp_path = tempfile.mkstemp(dir=self.data_dir, prefix=".nse_bhav_", suffix=".tmp")
+                        try:
+                            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                                df.to_csv(handle, index=False)
+                            os.replace(tmp_path, local_path)
+                        except Exception:
+                            try:
+                                os.unlink(tmp_path)
+                            except OSError:
+                                pass
+                            raise
                         return df
                 except Exception as exc:
                     logger.warning("Bhavcopy candidate failed for %s: %s", url, exc)

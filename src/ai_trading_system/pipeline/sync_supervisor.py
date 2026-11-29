@@ -22,12 +22,14 @@ Core pipeline stages (``ingest``, ``fundamentals``, ``fundamental_discovery``,
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
-from datetime import date, datetime, timedelta, timezone
+from contextlib import closing, contextmanager
+from datetime import date, datetime, time as dt_time, timedelta, timezone
+import fcntl
 import html
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -1009,6 +1011,264 @@ def run_sync_supervisor(
     return receipt
 
 
+DEFAULT_CATCHUP_EARLIEST_HOUR = 18
+DEFAULT_CATCHUP_EARLIEST_MINUTE = 15
+DEFAULT_CATCHUP_WAIT_SECONDS = 60.0
+DEFAULT_CATCHUP_MAX_ATTEMPTS = 3
+DEFAULT_CATCHUP_RETRY_COOLDOWN_MINUTES = 60.0
+
+
+def wait_for_runtime_readiness(
+    *,
+    project_root: Path | str | None = None,
+    wait_seconds: float = DEFAULT_CATCHUP_WAIT_SECONDS,
+    poll_interval_sec: float = 3.0,
+    network_host: str = "www.nseindia.com",
+    check_network: bool = True,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    resolver_fn: Callable[..., Any] = socket.getaddrinfo,
+) -> dict[str, Any]:
+    """Wait up to ``wait_seconds`` for external ``DATA_ROOT`` mount and network DNS after wake/boot."""
+    root = canonicalize_project_root(project_root)
+    load_project_env(root)
+    paths = get_domain_paths(project_root=root, data_domain="operational")
+
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    last_reason = "unknown"
+    last_detail = ""
+    attempts = 0
+
+    while True:
+        attempts += 1
+        data_ok = False
+        try:
+            require_data_root_available(paths)
+            data_ok = True
+        except Exception as exc:  # noqa: BLE001
+            last_reason = "data_root_unavailable"
+            last_detail = f"{type(exc).__name__}: {exc}"
+
+        if data_ok:
+            if not check_network:
+                return {"ready": True, "attempts": attempts}
+            try:
+                resolver_fn(network_host, 443)
+                return {"ready": True, "attempts": attempts}
+            except OSError as exc:
+                last_reason = "network_unavailable"
+                last_detail = f"{type(exc).__name__}: {exc}"
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {
+                "ready": False,
+                "reason": last_reason,
+                "detail": last_detail,
+                "attempts": attempts,
+            }
+        sleep_fn(min(max(0.1, float(poll_interval_sec)), remaining))
+
+
+def resolve_catchup_eligible_session(
+    *,
+    master_db_path: Path,
+    now: datetime | None = None,
+    earliest_hour: int = DEFAULT_CATCHUP_EARLIEST_HOUR,
+    earliest_minute: int = DEFAULT_CATCHUP_EARLIEST_MINUTE,
+) -> date:
+    """Return the latest NSE session expected to have EOD data published by ``now``."""
+    now_ist = (now or datetime.now(IST)).astimezone(IST)
+    latest_closed = resolve_session(master_db_path, now=now_ist)
+    cutoff = dt_time(int(earliest_hour), int(earliest_minute))
+    if latest_closed == now_ist.date() and now_ist.time() < cutoff:
+        prior_eod = datetime.combine(now_ist.date() - timedelta(days=1), dt_time(23, 59), tzinfo=IST)
+        return resolve_session(master_db_path, now=prior_eod)
+    return latest_closed
+
+
+def is_session_completed(
+    *,
+    control_plane_path: Path,
+    catchup_state_path: Path,
+    session: date,
+) -> tuple[bool, str]:
+    """Check whether ``session`` has already completed in control_plane or catchup_state."""
+    session_iso = session.isoformat()
+    if control_plane_path.exists():
+        try:
+            conn = duckdb.connect(str(control_plane_path), read_only=True)
+            try:
+                row = conn.execute(
+                    """
+                    SELECT run_id
+                    FROM pipeline_run
+                    WHERE CAST(run_date AS DATE) = CAST(? AS DATE)
+                      AND lower(trim(status)) = ?
+                    LIMIT 1
+                    """,
+                    [session_iso, "completed"],
+                ).fetchone()
+                if row is not None:
+                    return True, "control_plane_completed"
+            finally:
+                conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    if catchup_state_path.exists():
+        try:
+            state = json.loads(catchup_state_path.read_text(encoding="utf-8"))
+            completed = [str(s) for s in list(state.get("completed_sessions") or [])]
+            if session_iso in completed:
+                return True, "catchup_state_completed"
+        except Exception:  # noqa: BLE001
+            pass
+
+    return False, "not_completed"
+
+
+def evaluate_catchup_decision(
+    *,
+    project_root: Path | str | None = None,
+    now: datetime | None = None,
+    earliest_hour: int = DEFAULT_CATCHUP_EARLIEST_HOUR,
+    earliest_minute: int = DEFAULT_CATCHUP_EARLIEST_MINUTE,
+    max_attempts_per_session: int = DEFAULT_CATCHUP_MAX_ATTEMPTS,
+    retry_cooldown_minutes: float = DEFAULT_CATCHUP_RETRY_COOLDOWN_MINUTES,
+) -> dict[str, Any]:
+    """Decide whether a launchd/boot catch-up evening run should execute now."""
+    root = canonicalize_project_root(project_root)
+    load_project_env(root)
+    paths = get_domain_paths(project_root=root, data_domain="operational")
+    require_data_root_available(paths)
+
+    now_ist = (now or datetime.now(IST)).astimezone(IST)
+    eligible = resolve_catchup_eligible_session(
+        master_db_path=paths.master_db_path,
+        now=now_ist,
+        earliest_hour=earliest_hour,
+        earliest_minute=earliest_minute,
+    )
+    session_iso = eligible.isoformat()
+    catchup_state_path = paths.stage_store_dir / "sync_supervisor" / "catchup_state.json"
+    control_plane_path = paths.root_dir / "control_plane.duckdb"
+
+    completed, completion_source = is_session_completed(
+        control_plane_path=control_plane_path,
+        catchup_state_path=catchup_state_path,
+        session=eligible,
+    )
+    if completed:
+        return {
+            "should_run": False,
+            "reason": "already_completed",
+            "completion_source": completion_source,
+            "eligible_session": session_iso,
+        }
+
+    if catchup_state_path.exists():
+        try:
+            state = json.loads(catchup_state_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            state = {}
+        failures = (state.get("failed_attempts") or {}).get(session_iso) or {}
+        attempts = int(failures.get("attempts") or 0)
+        if attempts >= int(max_attempts_per_session):
+            return {
+                "should_run": False,
+                "reason": "max_attempts_reached",
+                "attempts": attempts,
+                "eligible_session": session_iso,
+            }
+        last_attempt_raw = failures.get("last_attempt_at")
+        if last_attempt_raw and float(retry_cooldown_minutes) > 0:
+            try:
+                last_dt = datetime.fromisoformat(str(last_attempt_raw))
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                elapsed_min = (now_ist.astimezone(timezone.utc) - last_dt.astimezone(timezone.utc)).total_seconds() / 60.0
+                if elapsed_min < float(retry_cooldown_minutes):
+                    return {
+                        "should_run": False,
+                        "reason": "retry_cooldown",
+                        "attempts": attempts,
+                        "retry_in_minutes": round(float(retry_cooldown_minutes) - elapsed_min, 1),
+                        "eligible_session": session_iso,
+                    }
+            except ValueError:
+                pass
+
+    return {
+        "should_run": True,
+        "reason": "catchup_due",
+        "eligible_session": session_iso,
+    }
+
+
+def record_catchup_outcome(
+    catchup_state_path: Path,
+    *,
+    session: str,
+    succeeded: bool,
+    exit_code: int,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Persist completion or bounded-retry state for catch-up triggers."""
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    state: dict[str, Any] = {}
+    if catchup_state_path.exists():
+        try:
+            state = json.loads(catchup_state_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            state = {}
+
+    completed = [str(s) for s in list(state.get("completed_sessions") or []) if str(s) != session]
+    failed_attempts = dict(state.get("failed_attempts") or {})
+
+    if succeeded:
+        completed.append(session)
+        completed = completed[-30:]
+        failed_attempts.pop(session, None)
+    else:
+        prev = dict(failed_attempts.get(session) or {})
+        failed_attempts[session] = {
+            "attempts": int(prev.get("attempts") or 0) + 1,
+            "last_attempt_at": now_utc.isoformat(),
+            "last_exit_code": int(exit_code),
+        }
+
+    updated = {
+        "updated_at": now_utc.isoformat(),
+        "last_session": session,
+        "last_exit_code": int(exit_code),
+        "completed_sessions": completed,
+        "failed_attempts": failed_attempts,
+    }
+    _write_json_atomic(catchup_state_path, updated)
+    return updated
+
+
+@contextmanager
+def _try_catchup_lock(lock_path: Path):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+", encoding="utf-8")
+    acquired = False
+    try:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ai-trading-evening-run",
@@ -1020,6 +1280,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--today", type=date.fromisoformat, default=None, help="Override maintenance date (YYYY-MM-DD).")
     parser.add_argument("--sync-only", action="store_true", help="Run pre-pipeline sync supervisor only (skip pipeline).")
     parser.add_argument("--preflight-only", action="store_true", help="Run preflight auth & source health check only.")
+    parser.add_argument("--catchup", action="store_true", help="Launchd/boot catch-up mode: wait for drive/network and run once per eligible session.")
+    parser.add_argument("--earliest-hour", type=int, default=DEFAULT_CATCHUP_EARLIEST_HOUR, help="Earliest IST hour for today's EOD catch-up.")
+    parser.add_argument("--earliest-minute", type=int, default=DEFAULT_CATCHUP_EARLIEST_MINUTE, help="Earliest IST minute for today's EOD catch-up.")
+    parser.add_argument("--wait-seconds", type=float, default=DEFAULT_CATCHUP_WAIT_SECONDS, help="Seconds to wait for DATA_ROOT mount and network in --catchup mode.")
+    parser.add_argument("--max-catchup-attempts", type=int, default=DEFAULT_CATCHUP_MAX_ATTEMPTS, help="Max failed catch-up attempts per session.")
     parser.add_argument("--dry-run", action="store_true", help="Evaluate cadence/preflight without downloading or writing.")
     parser.add_argument("--local-publish", action="store_true", help="Suppress Telegram alerts and forward --local-publish to pipeline.")
     parser.add_argument("--strict-preflight", action="store_true", help="Exit 1 if any preflight check is action_required or down.")
@@ -1048,19 +1313,21 @@ def _format_human(receipt: dict[str, Any]) -> str:
         lines.append(f"  preflight.{name}: {item.get('status')} — {item.get('detail')}")
     if "universe_maintenance" in receipt:
         um = receipt["universe_maintenance"]
+        err = f" — {um['error']}" if um.get("error") else ""
         lines.append(
-            f"  universe_maintenance: {um.get('status')} (updated={len(um.get('updated_symbols') or [])})"
+            f"  universe_maintenance: {um.get('status')} (updated={len(um.get('updated_symbols') or [])}){err}"
         )
     if "fundamentals_sync" in receipt:
         fs = receipt["fundamentals_sync"]
         fp = fs.get("filing_priority") or {}
         ws = fs.get("window_sweep") or {}
         rm = fs.get("readmodels_refresh") or {}
+        errs = f" — {'; '.join(fs['errors'])}" if fs.get("errors") else ""
         lines.append(
             "  fundamentals_sync: "
             f"{fs.get('status')} filing_symbols={len((fp.get('discovery') or {}).get('symbols') or [])} "
             f"filing_ok={fp.get('succeeded', 0)} sweep={ws.get('status')} "
-            f"sweep_ok={ws.get('succeeded', 0)} readmodels={rm.get('status')}"
+            f"sweep_ok={ws.get('succeeded', 0)} readmodels={rm.get('status')}{errs}"
         )
     return "\n".join(lines)
 
@@ -1071,6 +1338,112 @@ def main(argv: list[str] | None = None) -> int:
     if "--auto-sync" in extra_pipeline_args:
         extra_pipeline_args = [arg for arg in extra_pipeline_args if arg != "--auto-sync"]
 
+    if args.catchup:
+        return _run_catchup_entrypoint(args, extra_pipeline_args)
+
+    if args.dry_run or args.preflight_only:
+        return _execute_supervisor_and_pipeline(args, extra_pipeline_args)
+
+    try:
+        root = canonicalize_project_root(args.project_root)
+        load_project_env(root)
+        paths = get_domain_paths(project_root=root, data_domain="operational")
+        require_data_root_available(paths)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[sync-supervisor] fatal error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        return 2
+
+    lock_path = paths.stage_store_dir / "sync_supervisor" / "supervisor.lock"
+    with _try_catchup_lock(lock_path) as acquired:
+        if not acquired:
+            print(
+                "Another sync supervisor or universe refresh is already running — aborting to avoid DuckDB lock conflict",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+        return _execute_supervisor_and_pipeline(args, extra_pipeline_args)
+
+
+def _run_catchup_entrypoint(args: argparse.Namespace, extra_pipeline_args: list[str]) -> int:
+    readiness = wait_for_runtime_readiness(
+        project_root=args.project_root,
+        wait_seconds=args.wait_seconds,
+        check_network=not args.dry_run,
+    )
+    if not readiness.get("ready"):
+        if args.json:
+            print(json.dumps({"status": "deferred", **readiness}, indent=2, default=str))
+        else:
+            print(
+                f"[sync-supervisor] catchup deferred ({readiness.get('reason')}): {readiness.get('detail')}",
+                flush=True,
+            )
+        return 0
+
+    root = canonicalize_project_root(args.project_root)
+    paths = get_domain_paths(project_root=root, data_domain="operational")
+    supervisor_dir = paths.stage_store_dir / "sync_supervisor"
+
+    def _evaluate_and_run() -> int:
+        try:
+            decision = evaluate_catchup_decision(
+                project_root=root,
+                now=(
+                    datetime.combine(args.today, dt_time(args.earliest_hour, args.earliest_minute), tzinfo=IST)
+                    if args.today is not None
+                    else None
+                ),
+                earliest_hour=args.earliest_hour,
+                earliest_minute=args.earliest_minute,
+                max_attempts_per_session=args.max_catchup_attempts,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[sync-supervisor] catchup evaluation failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            return 2
+
+        if not decision.get("should_run"):
+            if args.json:
+                print(json.dumps({"status": "skipped", **decision}, indent=2, default=str))
+            else:
+                print(
+                    f"[sync-supervisor] catchup skipped session={decision.get('eligible_session')} "
+                    f"reason={decision.get('reason')}",
+                    flush=True,
+                )
+            return 0
+
+        if args.dry_run:
+            if args.json:
+                print(json.dumps({"status": "would_run", **decision}, indent=2, default=str))
+            else:
+                print(
+                    f"[sync-supervisor] catchup would_run session={decision.get('eligible_session')}",
+                    flush=True,
+                )
+            return 0
+
+        args.decision_session = args.decision_session or str(decision["eligible_session"])
+        rc = _execute_supervisor_and_pipeline(args, extra_pipeline_args)
+        record_catchup_outcome(
+            supervisor_dir / "catchup_state.json",
+            session=args.decision_session,
+            succeeded=(rc == 0),
+            exit_code=rc,
+        )
+        return rc
+
+    if args.dry_run:
+        return _evaluate_and_run()
+
+    with _try_catchup_lock(supervisor_dir / "supervisor.lock") as acquired:
+        if not acquired:
+            print("[sync-supervisor] catchup skipped: another sync supervisor run holds the lock", flush=True)
+            return 0
+        return _evaluate_and_run()
+
+
+def _execute_supervisor_and_pipeline(args: argparse.Namespace, extra_pipeline_args: list[str]) -> int:
     try:
         receipt = run_sync_supervisor(
             project_root=args.project_root,

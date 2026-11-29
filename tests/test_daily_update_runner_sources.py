@@ -1158,3 +1158,47 @@ def test_target_absent_is_not_missing_exchange_report(tmp_path, monkeypatch):
         raw_dir=tmp_path, trade_dates=["2026-09-10"], security_map={}
     )
     assert missing == ["2026-09-10"]
+
+
+def test_truncated_nse_bhavcopy_triggers_force_refresh_or_marks_missing(tmp_path, monkeypatch):
+    security_map = {f"SYM{i:03d}": {"symbol_id": f"SYM{i:03d}", "security_id": str(1000 + i)} for i in range(120)}
+    truncated = pd.DataFrame(
+        [
+            dict(SYMBOL=f"SYM{i:03d}", SERIES="EQ", OPEN=10, HIGH=12, LOW=9, CLOSE=11, TOTTRDQTY=100)
+            for i in range(11)
+        ]
+    )
+    full = pd.DataFrame(
+        [
+            dict(SYMBOL=f"SYM{i:03d}", SERIES="EQ", OPEN=10, HIGH=12, LOW=9, CLOSE=11, TOTTRDQTY=100)
+            for i in range(600)
+        ]
+    )
+    (tmp_path / "nse_27NOV2026.csv").write_text("stale\n", encoding="utf-8")
+    calls: list[bool] = []
+
+    def fake_get(self, day, *, force_refresh=False):
+        calls.append(force_refresh)
+        return full if force_refresh else truncated
+
+    monkeypatch.setattr(NSECollector, "get_bhavcopy", fake_get)
+    rows, _, missing = daily_update_runner._fetch_nse_bhavcopy_rows(
+        raw_dir=tmp_path,
+        trade_dates=["2026-11-27"],
+        security_map=security_map,
+    )
+    assert calls == [False, True]
+    assert missing == []
+    assert len(rows) == 120
+
+    # If force_refresh also returns < 500 rows, treat date as missing instead of caching truncated data.
+    (tmp_path / "nse_27NOV2026.csv").unlink(missing_ok=True)
+    monkeypatch.setattr(NSECollector, "get_bhavcopy", lambda self, day, *, force_refresh=False: truncated)
+    rows2, _, missing2 = daily_update_runner._fetch_nse_bhavcopy_rows(
+        raw_dir=tmp_path,
+        trade_dates=["2026-11-27"],
+        security_map=security_map,
+    )
+    assert rows2.empty
+    assert missing2 == ["2026-11-27"]
+    assert not (tmp_path / "nse_27NOV2026.csv").exists()

@@ -1117,8 +1117,11 @@ before opening any deterministic pipeline stage:
 Core pipeline stages remain offline and deterministic. Supervisor receipts are
 recorded under `$DATA_ROOT/stage_store/sync_supervisor/`. For hands-free macOS
 scheduling, `scripts/install_launchd_evening_run.sh` renders or installs a
-Mon–Fri `launchd` LaunchAgent (`com.aitradingsystem.evening_run`) targeting
-`scripts/run_daily_shadow.sh --auto-sync`.
+`launchd` LaunchAgent (`com.aitradingsystem.evening_run`) invoking
+`sync_supervisor --catchup` (`RunAtLoad` + 30-minute `StartInterval` + Mon–Fri
+`StartCalendarInterval`), waiting up to 60 seconds for `$DATA_ROOT` and network
+readiness after wake or cold boot and running once per eligible completed
+session (after 18:15 IST on trading days).
 
 ## Where to go deeper
 

@@ -28,8 +28,8 @@ def test_collect_sync_freshness_reads_all_stores(monkeypatch, tmp_path: Path) ->
     monkeypatch.setenv("DATA_ROOT", str(data_root))
 
     with duckdb.connect(str(data_root / "ohlcv.duckdb")) as conn:
-        conn.execute("CREATE TABLE _catalog (symbol_id VARCHAR, exchange VARCHAR, date DATE)")
-        conn.execute("INSERT INTO _catalog VALUES ('RELIANCE', 'NSE', DATE '2026-11-27')")
+        conn.execute("CREATE TABLE _catalog (symbol_id VARCHAR, exchange VARCHAR, timestamp TIMESTAMP)")
+        conn.execute("INSERT INTO _catalog VALUES ('RELIANCE', 'NSE', TIMESTAMP '2026-11-27 15:30:00')")
         conn.execute("CREATE TABLE _delivery (symbol_id VARCHAR, exchange VARCHAR, timestamp DATE)")
         conn.execute("INSERT INTO _delivery VALUES ('RELIANCE', 'NSE', DATE '2026-11-27')")
 

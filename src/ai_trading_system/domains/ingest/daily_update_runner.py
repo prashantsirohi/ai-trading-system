@@ -728,10 +728,34 @@ def _fetch_nse_bhavcopy_rows(
 
     for trade_date in trade_dates:
         df = collector.get_bhavcopy(trade_date)
+        out_path = raw_dir / _bhavcopy_filename(trade_date)
+        if not df.empty and len(security_map) >= 100 and len(df) < 500:
+            logger.warning(
+                "NSE bhavcopy for %s looks truncated (%d rows < 500); purging cache and retrying",
+                trade_date,
+                len(df),
+            )
+            if out_path.exists():
+                out_path.unlink(missing_ok=True)
+            if hasattr(collector, "_local_bhavcopy_path"):
+                Path(collector._local_bhavcopy_path(trade_date)).unlink(missing_ok=True)
+            try:
+                df = collector.get_bhavcopy(trade_date, force_refresh=True)
+            except TypeError:
+                df = collector.get_bhavcopy(trade_date)
+            if not df.empty and len(df) < 500:
+                logger.warning(
+                    "NSE bhavcopy retry for %s still truncated (%d rows < 500); treating date as missing",
+                    trade_date,
+                    len(df),
+                )
+                if hasattr(collector, "_local_bhavcopy_path"):
+                    Path(collector._local_bhavcopy_path(trade_date)).unlink(missing_ok=True)
+                missing_dates.append(trade_date)
+                continue
         if df.empty:
             missing_dates.append(trade_date)
             continue
-        out_path = raw_dir / _bhavcopy_filename(trade_date)
         if not out_path.exists():
             df.to_csv(out_path, index=False)
         normalized = _normalize_bhavcopy_frame(

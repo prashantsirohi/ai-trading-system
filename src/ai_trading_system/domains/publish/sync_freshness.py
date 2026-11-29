@@ -36,7 +36,7 @@ def collect_sync_freshness(
 
     ohlcv_date, ohlcv_lag = _ohlcv_table_lag(
         paths.ohlcv_db_path,
-        "SELECT MAX(CAST(date AS DATE)) FROM _catalog",
+        "SELECT MAX(CAST(timestamp AS DATE)) FROM _catalog WHERE exchange = 'NSE'",
         parsed_run_date,
     )
     delivery_date, delivery_lag = _ohlcv_table_lag(

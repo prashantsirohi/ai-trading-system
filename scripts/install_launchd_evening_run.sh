@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Render, install, or uninstall the macOS launchd job for the Mon-Fri evening run.
+# Render, install, or uninstall the macOS launchd job for the Mon-Fri evening run
+# with login/boot/wake catch-up and external-drive/network readiness waiting.
 #
 # Usage:
-#   scripts/install_launchd_evening_run.sh [--print] [--hour 18] [--minute 15]
-#   scripts/install_launchd_evening_run.sh --install [--hour 18] [--minute 15]
+#   scripts/install_launchd_evening_run.sh [--print] [--hour 18] [--minute 15] [--interval 1800] [--wait-seconds 60]
+#   scripts/install_launchd_evening_run.sh --install [--hour 18] [--minute 15] [--interval 1800] [--wait-seconds 60]
 #   scripts/install_launchd_evening_run.sh --uninstall
 
 set -euo pipefail
@@ -17,6 +18,8 @@ PY="$REPO/.venv/bin/python"
 ACTION="print"
 HOUR=18
 MINUTE=15
+INTERVAL=1800
+WAIT_SECONDS=60
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -40,8 +43,16 @@ while [[ $# -gt 0 ]]; do
       MINUTE="${2:?missing value for --minute}"
       shift 2
       ;;
+    --interval)
+      INTERVAL="${2:?missing value for --interval}"
+      shift 2
+      ;;
+    --wait-seconds)
+      WAIT_SECONDS="${2:?missing value for --wait-seconds}"
+      shift 2
+      ;;
     -h|--help)
-      sed -n '2,8p' "$0"
+      sed -n '2,9p' "$0"
       exit 0
       ;;
     *)
@@ -57,6 +68,14 @@ if [[ ! "$HOUR" =~ ^[0-9]+$ ]] || (( HOUR < 0 || HOUR > 23 )); then
 fi
 if [[ ! "$MINUTE" =~ ^[0-9]+$ ]] || (( MINUTE < 0 || MINUTE > 59 )); then
   echo "Invalid --minute: $MINUTE (expected 0..59)" >&2
+  exit 2
+fi
+if [[ ! "$INTERVAL" =~ ^[0-9]+$ ]] || (( INTERVAL < 60 )); then
+  echo "Invalid --interval: $INTERVAL (expected integer >= 60 seconds)" >&2
+  exit 2
+fi
+if [[ ! "$WAIT_SECONDS" =~ ^[0-9]+$ ]] || (( WAIT_SECONDS < 0 )); then
+  echo "Invalid --wait-seconds: $WAIT_SECONDS (expected integer >= 0)" >&2
   exit 2
 fi
 
@@ -81,17 +100,19 @@ print(paths.logs_dir)
 PY
 )"
 
-RENDERED="$(PYTHONPATH="$REPO/src" "$PY" - "$TEMPLATE" "$REPO" "$LOGS_DIR" "$HOUR" "$MINUTE" <<'PY'
+RENDERED="$(PYTHONPATH="$REPO/src" "$PY" - "$TEMPLATE" "$REPO" "$LOGS_DIR" "$HOUR" "$MINUTE" "$INTERVAL" "$WAIT_SECONDS" <<'PY'
 import sys
 from pathlib import Path
 
-template, repo, logs_dir, hour, minute = sys.argv[1:]
+template, repo, logs_dir, hour, minute, interval, wait_seconds = sys.argv[1:]
 text = Path(template).read_text(encoding="utf-8")
 text = (
     text.replace("__REPO_ROOT__", repo)
     .replace("__LOGS_DIR__", logs_dir)
     .replace("__HOUR__", str(int(hour)))
     .replace("__MINUTE__", str(int(minute)))
+    .replace("__INTERVAL__", str(int(interval)))
+    .replace("__WAIT_SECONDS__", str(int(wait_seconds)))
 )
 print(text, end="")
 PY
@@ -107,4 +128,4 @@ printf '%s' "$RENDERED" > "$PLIST_DEST"
 plutil -lint "$PLIST_DEST"
 launchctl bootout "gui/$(id -u)" "$PLIST_DEST" >/dev/null 2>&1 || launchctl unload "$PLIST_DEST" >/dev/null 2>&1 || true
 launchctl bootstrap "gui/$(id -u)" "$PLIST_DEST" >/dev/null 2>&1 || launchctl load "$PLIST_DEST"
-echo "Installed and loaded $PLIST_DEST (Mon-Fri ${HOUR}:$(printf '%02d' "$MINUTE") local time)"
+echo "Installed and loaded $PLIST_DEST (Mon-Fri ${HOUR}:$(printf '%02d' "$MINUTE") + boot/wake catch-up every ${INTERVAL}s)"

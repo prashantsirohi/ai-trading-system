@@ -45,11 +45,13 @@ session gate. Pass `--auto-sync` (or `AUTO_SYNC=1`) to run the pre-pipeline
 sync supervisor (`ai_trading_system.pipeline.sync_supervisor`) before launching
 the pipeline, or `--sync-only` to run only the supervisor checks and syncs.
 `ai-trading-evening-run` provides the same pre-pipeline supervisor entrypoint
-(`--preflight-only`, `--sync-only`, `--dry-run`, `--local-publish`) and invokes
+(`--preflight-only`, `--sync-only`, `--catchup`, `--dry-run`, `--local-publish`) and invokes
 `./scripts/run_daily_shadow.sh` afterward when neither `--sync-only` nor
-`--preflight-only` is set. `scripts/install_launchd_evening_run.sh` renders
-(`--print`), installs (`--install`), or removes (`--uninstall`) the Mon–Fri
-macOS `launchd` LaunchAgent for automated evening runs. Extra pipeline arguments are forwarded, including `--local-publish`.
+`--preflight-only` is set. Passing `--catchup` waits for `$DATA_ROOT` mount
+and network readiness and runs at most once per eligible completed NSE session
+(respecting the 18:15 IST EOD publication cutoff). `scripts/install_launchd_evening_run.sh` renders
+(`--print`), installs (`--install`), or removes (`--uninstall`) the macOS
+`launchd` LaunchAgent with login/boot/wake catch-up. Extra pipeline arguments are forwarded, including `--local-publish`.
 The default decision session is the latest scheduled NSE weekday session closed
 by 15:30 IST, resolved from `$DATA_ROOT/masterdata.db:nse_holidays` before run
 creation. Holidays, weekends and pre-close runs resolve to the preceding expected
