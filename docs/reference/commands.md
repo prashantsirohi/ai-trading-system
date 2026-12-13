@@ -709,3 +709,28 @@ immediately before publish. Explicit stage lists remain authoritative.
 `--daily-review-mode off` to disable it. Disabling final review also requires
 disabling daily review. For isolated replay and output details see
 [daily review](../stages/daily_review.md#commands).
+
+## Advisory AI Strategy Agent
+
+`ai-trading-daily-advisor` (or `python -m ai_trading_system.domains.strategy_agent.cli`)
+runs the ledger-only **AI-1** daily strategy advisor over a completed,
+hash-verified `daily_review` run using `config/strategies/agent/strategy_v1.yaml`.
+It enforces a post-run gate (`SKIPPED` on failed pipeline, unpromoted/corrupt
+artifacts, or non-`PASS` calendar), runs paper-only by default, caches pinned
+`temperature: 0.0` OpenRouter responses by `(dossier_hash, agent_version)`,
+enforces per-run cost/latency/token budgets, writes artifacts to
+`$DATA_ROOT/pipeline_runs/<run_id>/ai_advisor/attempt_<n>/`, and persists
+recommendations, `CODE_COUNTERFACTUAL`, and `QUEUE_CONTROL` rows to
+`$DATA_ROOT/agent_strategy.duckdb`:
+
+```bash
+PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.strategy_agent.cli --deterministic-only
+PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.strategy_agent.cli --run-id <run_id> --json
+```
+
+Key flags: `--run-id`, `--pipeline-exit-code`, `--strategy-path`,
+`--deterministic-only`, `--include-actual-journal` (explicit opt-in to send
+read-only `trade_journal.duckdb` holdings), `--no-cache`, `--no-persist`,
+`--output-dir`, `--db-path`, `--json`. Set `AI_ADVISOR_ENABLED=1` when invoking
+`./scripts/run_daily_shadow.sh` to run the advisor non-blocking after shadow
+runs. See [AI strategy agent plan](../development/ai_strategy_agent_plan.md).

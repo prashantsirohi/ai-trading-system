@@ -24,3 +24,19 @@ llm_brain:
     fallback: deepseek/deepseek-v4-pro
     max_output_tokens: 4000
     temperature: 0.25
+  daily_strategy_advisor:
+    primary: deepseek/deepseek-v4-flash
+    fallback: qwen/qwen3-235b-a22b-2507
+    max_input_tokens: 32000
+    max_output_tokens: 3600
+    temperature: 0.0
+    max_cost_usd: 0.50
+    max_latency_seconds: 120.0
+  weekly_strategy_review:
+    primary: deepseek/deepseek-v4-pro
+    fallback: qwen/qwen3-235b-a22b-2507
+    max_input_tokens: 48000
+    max_output_tokens: 4500
+    temperature: 0.0
+    max_cost_usd: 3.00
+    max_latency_seconds: 600.0

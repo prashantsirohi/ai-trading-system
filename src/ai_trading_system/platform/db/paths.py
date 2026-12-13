@@ -296,6 +296,16 @@ def control_plane_db_path(
     ).root_dir / "control_plane.duckdb"
 
 
+def agent_strategy_db_path(
+    project_root: Path | str | None = None,
+    data_domain: str | None = None,
+) -> Path:
+    """Resolve the advisory AI strategy-agent store for a data domain."""
+    return get_domain_paths(
+        project_root=project_root, data_domain=data_domain
+    ).root_dir / "agent_strategy.duckdb"
+
+
 __all__ = [
     "DataDomain",
     "DataDomainPaths",
@@ -309,4 +319,5 @@ __all__ = [
     "research_static_end_date",
     "trade_journal_db_path",
     "control_plane_db_path",
+    "agent_strategy_db_path",
 ]

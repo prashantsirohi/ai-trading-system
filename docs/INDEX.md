@@ -100,6 +100,7 @@
 - [m2_measurement_contract](development/m2_measurement_contract.md)
 - [m1_decision_ownership_audit](development/m1_decision_ownership_audit.md) — verified consumers, recorded walkthroughs, proposed decision contracts, and open G1 acceptance evidence
 - [decision_ownership_and_consolidation_plan](development/decision_ownership_and_consolidation_plan.md) — planned Phase 3.5 decision ownership, measurement, operator workflow, and gated lifecycle consolidation
+- [ai_strategy_agent_plan](development/ai_strategy_agent_plan.md) — proposed central daily AI strategy agent, weekly performance review, and governed strategy evolution plan
 - [contributing](development/contributing.md)
 - [coding_standards](development/coding_standards.md)
 - [testing_strategy](development/testing_strategy.md)

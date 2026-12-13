@@ -529,6 +529,7 @@ Canonical operational paths are resolved beneath `$DATA_ROOT`:
 | `$DATA_ROOT/execution.duckdb` | Orders, fills, positions, and execution ledger state. |
 | `$DATA_ROOT/trade_journal.duckdb` | On-demand broker imports, provenance, actual-portfolio reconstruction, reconciliations, episodes, evaluations, and annotations. |
 | `$DATA_ROOT/candidate_tracker.duckdb` | Candidate episodes, snapshots, reviews, alerts, and current lifecycle state. |
+| `$DATA_ROOT/agent_strategy.duckdb` | Advisory AI strategy-agent versions, daily run/decision ledger, and Phase 1–3 audit state; isolated from pipeline and execution. |
 | `$DATA_ROOT/masterdata.db` | Shared instrument/master data. |
 | `$DATA_ROOT/fundamentals/` | Fundamental snapshots and stores. |
 | `$DATA_ROOT/research_screener/` | Isolated persistent screener control plane and immutable canary/universe/filing, annual-report, and J-curve research packs; no daily-pipeline or execution consumer. |
@@ -1092,6 +1093,22 @@ The CLI default is off; append `--daily-review-mode off` to the wrapper to disab
 this pilot. Disabling Final Review also requires disabling daily review.
 No rank, admission, lifecycle, execution or broker authority changes. See the
 [daily review contract](stages/daily_review.md).
+
+`ai-trading-daily-advisor` (`ai_trading_system.domains.strategy_agent.cli`) runs
+the ledger-only **AI-1** step of the advisory
+[AI Strategy Agent](development/ai_strategy_agent_plan.md) as a post-run job
+downstream of `daily_review`. It gates on a zero pipeline exit code, promoted
+hash-verified `daily_review` / `rank` / `insight` artifacts, and `PASS` calendar
+(recording `SKIPPED` otherwise), operates paper-only by default (actual
+`trade_journal` holdings require explicit `--include-actual-journal`), verifies
+`config/strategies/agent/strategy_v1.yaml` against code-locked guardrails,
+caches pinned `temperature: 0.0` OpenRouter responses by `(dossier_hash, agent_version)`,
+enforces per-run cost/latency/token budgets (`FALLBACK` on breach or validation
+error), records code-defined `CODE_COUNTERFACTUAL` and `QUEUE_CONTROL` rows,
+writes immutable artifacts under `pipeline_runs/<run_id>/ai_advisor/`, and
+persists to `$DATA_ROOT/agent_strategy.duckdb`. Set `AI_ADVISOR_ENABLED=1` with
+`./scripts/run_daily_shadow.sh` to run it non-blocking after shadow runs; it has
+no operator-facing publish surface in AI-1 and zero execution or broker authority.
 
 ### Pre-pipeline Unified Auto-Sync Supervisor
 

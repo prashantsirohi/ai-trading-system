@@ -21,6 +21,8 @@
 #                          the latest failed/interrupted run for RUN_DATE (skips
 #                          completed stages); otherwise mints shadow-<DATE>-<HHMMSS>.
 #   PATTERN_LANE_WORKERS   process-pool workers for the lane scan (default: 4)
+#   AI_ADVISOR_ENABLED     set to 1 to run ai-trading-daily-advisor non-blocking
+#                          after a successful daily_review run (default: 0).
 
 set -uo pipefail
 
@@ -187,6 +189,15 @@ else
   echo "Report: (none)"
 fi
 echo "----------------------------------------------------------------"
+
+# 6b. Optional non-blocking Daily AI Strategy Advisor (advisory/shadow only).
+#     Runs its own post-run gate and records SKIPPED when PIPELINE_RC != 0.
+if [[ "${AI_ADVISOR_ENABLED:-0}" == "1" ]]; then
+  echo "[daily-shadow] running advisory AI strategy advisor for run_id=$RUN_ID (pipeline_rc=$PIPELINE_RC)"
+  "$PY" -m ai_trading_system.domains.strategy_agent.cli \
+    --run-id "$RUN_ID" --pipeline-exit-code "$PIPELINE_RC" \
+    || echo "[daily-shadow] warning: daily AI advisor failed (non-blocking)" >&2
+fi
 
 # 7. Leave a run-specific human review form; never prompt or overwrite notes.
 # Review minutes cannot be inferred from pipeline duration or the session gate.

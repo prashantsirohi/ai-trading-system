@@ -1,0 +1,89 @@
+strategy_id: central_swing_advisor
+version: 1
+description: >
+  Initial advisory swing strategy combining multi-lane I/F/P evidence,
+  Weinstein stage structure, catalyst alignment, and regime discipline.
+
+hard_guardrails:
+  strategy_side: LONG_ONLY
+  respect_new_buys_allowed: true
+  require_trusted_dq: true
+  require_invalidation_level: true
+  execution_authority: ADVISORY_ONLY
+
+tunable_policy:
+  regime_posture:
+    strong_bull:
+      max_buy_candidates: 5
+      max_watchlist: 8
+      allow_new_buys: true
+      posture_note: "Full offensive posture for confirmed Stage 2 / S1->S2 leaders."
+    bull:
+      max_buy_candidates: 5
+      max_watchlist: 8
+      allow_new_buys: true
+      posture_note: "Selective offensive posture; prefer multi-lane or Final Review setups."
+    cautious_bull:
+      max_buy_candidates: 3
+      max_watchlist: 6
+      allow_new_buys: true
+      posture_note: "Tighten selection to highest-confluence, unextended Stage 2 setups."
+    neutral:
+      max_buy_candidates: 2
+      max_watchlist: 5
+      allow_new_buys: true
+      posture_note: "Defensive selectivity; favor F+P / I+F+P confluence with strict invalidation."
+    risk_off:
+      max_buy_candidates: 0
+      max_watchlist: 5
+      allow_new_buys: false
+      posture_note: "Capital preservation; zero new buy candidates, prioritize open-position risk review."
+
+  dossier_limits:
+    max_investigate_rows: 20
+    max_watch_rows: 5
+    max_total_symbols: 40
+    include_actual_journal: false
+    investigate_sort_order:
+      - material_change
+      - final_review_selected
+      - lane_count
+      - allowed_stage
+      - rank_score
+      - priority
+
+  lane_rules:
+    allowed_buy_stages:
+      - stage_2_advancing
+      - stage_2_consolidating
+      - stage_1_to_2_transition
+      - S2
+      - S1_TO_S2
+    preferred_cohorts:
+      - I+F+P
+      - F+P
+      - I+P
+      - I+F
+      - P
+      - F
+    require_final_review_or_multi_lane_for_buy: true
+    allow_investigator_only_buy: false
+    max_extension_pct_for_buy: 12.0
+
+  position_rules:
+    exit_watch_triggers:
+      - TECHNICAL_FAILURE
+      - RESULT_FAILURE
+      - REMOVE_FROM_TRACKING
+      - SMA20_BREAK
+      - INVESTIGATOR_TRAP
+    trim_watch_triggers:
+      - FINAL_REVIEW_DEFER
+      - STAGE_DETERIORATION
+
+  thesis_guidelines:
+    - "Review 100% of open PAPER positions first and surface every active risk trigger (ACTUAL holdings included only if explicitly enabled)."
+    - "Prioritize Stage 2 or high-confidence S1->S2 setups backed by P+F or I+F+P convergence."
+    - "Never emit BUY_CANDIDATE for Investigator-only rows without pattern or Final Review confirmation."
+    - "Downgrade extended setups (extension_pct above max_extension_pct_for_buy) to WATCH_PULLBACK."
+    - "Require an explicit structural trigger, invalidation level, and cited evidence artifacts on every buy candidate."
