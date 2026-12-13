@@ -107,11 +107,12 @@ PROMPT_TEMPLATE_HASH = sha256(
 ).hexdigest()
 
 DEFAULT_ADVISOR_ROUTE: dict[str, Any] = {
-    "primary": "deepseek/deepseek-v4-flash",
-    "fallback": "qwen/qwen3-235b-a22b-2507",
+    "primary": "z-ai/glm-5.4",
+    "fallback": "deepseek/deepseek-v4-pro",
     "max_input_tokens": 32000,
-    "max_output_tokens": 3600,
+    "max_output_tokens": 10000,
     "temperature": 0.0,
+    "reasoning_effort": "low",
     "max_cost_usd": 0.50,
     "max_latency_seconds": 120.0,
 }
@@ -230,8 +231,9 @@ def _call_openrouter_advisor(
         )
 
     max_latency_sec = float(route.get("max_latency_seconds") or 120.0)
-    max_output_tokens = int(route.get("max_output_tokens") or 3600)
+    max_output_tokens = int(route.get("max_output_tokens") or 10000)
     temperature = float(route.get("temperature") if route.get("temperature") is not None else 0.0)
+    reasoning_effort = str(route.get("reasoning_effort") or "").strip().lower()
 
     models = [str(route.get("primary") or DEFAULT_ADVISOR_ROUTE["primary"])]
     fallback_model = str(route.get("fallback") or "").strip()
@@ -242,22 +244,25 @@ def _call_openrouter_advisor(
     for model in models:
         started = time.monotonic()
         try:
+            req_payload: dict[str, Any] = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "max_tokens": max_output_tokens,
+                "temperature": temperature,
+                "response_format": {"type": "json_object"},
+            }
+            if reasoning_effort:
+                req_payload["reasoning"] = {"effort": reasoning_effort}
             response = requests.post(
                 "https://openrouter.ai/api/v1/chat/completions",
                 headers={
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
                 },
-                json={
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    "max_tokens": max_output_tokens,
-                    "temperature": temperature,
-                    "response_format": {"type": "json_object"},
-                },
+                json=req_payload,
                 timeout=max_latency_sec,
             )
             elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -290,7 +295,7 @@ def _call_openrouter_advisor(
 
 def _check_budget(meta: dict[str, Any], route: dict[str, Any]) -> str | None:
     max_input_tokens = int(route.get("max_input_tokens") or 32000)
-    max_output_tokens = int(route.get("max_output_tokens") or 3600)
+    max_output_tokens = int(route.get("max_output_tokens") or 10000)
     max_cost_usd = float(route.get("max_cost_usd") or 0.50)
     max_latency_ms = int(float(route.get("max_latency_seconds") or 120.0) * 1000)
 
@@ -795,7 +800,8 @@ def run_daily_advisor(
     decoding_params = {
         "temperature": float(route.get("temperature") if route.get("temperature") is not None else 0.0),
         "max_input_tokens": int(route.get("max_input_tokens") or 32000),
-        "max_output_tokens": int(route.get("max_output_tokens") or 3600),
+        "max_output_tokens": int(route.get("max_output_tokens") or 10000),
+        "reasoning_effort": str(route.get("reasoning_effort") or "").strip().lower() or None,
         "response_format": "json_object",
     }
     decoding_params_json = canonical_json(decoding_params)

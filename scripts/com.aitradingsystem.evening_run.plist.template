@@ -29,6 +29,8 @@
     <string>__REPO_ROOT__/src</string>
     <key>AUTO_SYNC</key>
     <string>1</string>
+    <key>AI_ADVISOR_ENABLED</key>
+    <string>1</string>
   </dict>
   <key>StartCalendarInterval</key>
   <array>

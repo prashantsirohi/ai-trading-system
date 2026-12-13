@@ -85,7 +85,7 @@ def _mock_valid_llm_response(include_actual: bool):
                 ],
             },
             {
-                "model_id": "deepseek/deepseek-v4-flash",
+                "model_id": "z-ai/glm-5.4",
                 "prompt_hash": "p1",
                 "response_hash": "r1",
                 "tokens_prompt": 200,
@@ -479,3 +479,75 @@ def test_non_buy_recommendations_only_in_code_counterfactual(tmp_path: Path) -> 
     assert cf_rows[0]["trigger_text"] == "Breakout above 220"
     assert cf_rows[0]["invalidation_text"] == "Close below 200"
     assert cf_rows[0]["confidence"] == "LOW"
+
+
+def test_openrouter_payload_includes_reasoning_effort_and_hashes_agent_version(
+    monkeypatch,
+) -> None:
+    from ai_trading_system.domains.strategy_agent.daily_advisor import (
+        DEFAULT_ADVISOR_ROUTE,
+        _call_openrouter_advisor,
+        _compute_agent_version,
+    )
+    from ai_trading_system.domains.strategy_agent.spec import load_strategy_spec
+
+    spec, _, policy_hash = load_strategy_spec(project_root=_repo_root())
+    captured: dict = {}
+
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "model": "z-ai/glm-5.4",
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "market_stance": {
+                                        "regime": "bull",
+                                        "breadth_read": "ok",
+                                        "sector_focus": [],
+                                        "risk_posture": "ok",
+                                        "data_trust_note": "trusted",
+                                    },
+                                    "position_actions": [],
+                                    "recommendations": [],
+                                    "rejection_reasons": [],
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "cost": 0.001},
+            }
+
+    def _fake_post(url, *, headers, json, timeout):
+        captured["url"] = url
+        captured["payload"] = json
+        captured["timeout"] = timeout
+        return _FakeResp()
+
+    monkeypatch.setattr("requests.post", _fake_post)
+    dossier = {"market_context": {}, "paper_positions": [], "actual_positions": [], "candidates": []}
+    _, meta = _call_openrouter_advisor(dossier, spec, DEFAULT_ADVISOR_ROUTE, api_key="test-key")
+
+    assert captured["payload"]["model"] == "z-ai/glm-5.4"
+    assert captured["payload"]["max_tokens"] == 10000
+    assert captured["payload"]["temperature"] == 0.0
+    assert captured["payload"]["reasoning"] == {"effort": "low"}
+    assert meta["model_id"] == "z-ai/glm-5.4"
+
+    v_low = _compute_agent_version(
+        policy_hash=policy_hash,
+        model_id="z-ai/glm-5.4",
+        decoding_params={"temperature": 0.0, "reasoning_effort": "low"},
+    )
+    v_med = _compute_agent_version(
+        policy_hash=policy_hash,
+        model_id="z-ai/glm-5.4",
+        decoding_params={"temperature": 0.0, "reasoning_effort": "medium"},
+    )
+    assert v_low != v_med

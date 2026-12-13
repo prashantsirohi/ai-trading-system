@@ -1106,9 +1106,30 @@ caches pinned `temperature: 0.0` OpenRouter responses by `(dossier_hash, agent_v
 enforces per-run cost/latency/token budgets (`FALLBACK` on breach or validation
 error), records code-defined `CODE_COUNTERFACTUAL` and `QUEUE_CONTROL` rows,
 writes immutable artifacts under `pipeline_runs/<run_id>/ai_advisor/`, and
-persists to `$DATA_ROOT/agent_strategy.duckdb`. Set `AI_ADVISOR_ENABLED=1` with
-`./scripts/run_daily_shadow.sh` to run it non-blocking after shadow runs; it has
-no operator-facing publish surface in AI-1 and zero execution or broker authority.
+persists to `$DATA_ROOT/agent_strategy.duckdb`. `AI_ADVISOR_ENABLED=1` is wired
+into `scripts/com.aitradingsystem.evening_run.plist.template` (or can be set
+with `./scripts/run_daily_shadow.sh`) to run AI-1 non-blocking after shadow runs;
+it has no operator-facing publish surface in AI-1 and zero execution or broker
+authority.
+
+`ai-trading-weekly-review` (`ai_trading_system.domains.strategy_agent.weekly_cli`)
+runs the **AI-3** deterministic outcome maturation and Weekend Strategy Critic
+step against `$DATA_ROOT/agent_strategy.duckdb` and `$DATA_ROOT/ohlcv.duckdb`.
+It matures `decision` rows strictly up to `--as-of-date` (no future-bar leakage)
+using exact M2 semantics (`5/10/20` horizons, next NSE open + 5 bps slippage,
+`NIFTY_50`-relative returns, entry-day MFE/MAE, `>40%` jump exclusion,
+`(exchange, symbol, episode, agent_version)` deduplication, 20-session
+moving-block bootstrap, and separate AI pick / code counterfactual / deterministic
+queue control cohorts) into `decision_outcome`, stores the secondary
+decision-close liquid-universe-median diagnostic separately in
+`decision_outcome_diagnostic` (`DIAGNOSTIC_ONLY_NOT_FOR_M2_ACCEPTANCE`), evaluates
+the M2 acceptance gate, invokes OpenRouter (`z-ai/glm-5.4` with `reasoning_effort:
+medium`, `deepseek/deepseek-v4-pro` fallback, or deterministic fallback on budget
+breach/invalid proposal), writes `weekly_strategy_review.md` and
+`weekly_strategy_review.json` under `$DATA_ROOT/reports/strategy_agent/weekly_<as_of>/`,
+and queues validated non-weakening `strategy_change_proposal` rows in `PENDING`
+backlog status without mutating the active Champion `strategy_v1.yaml`. **AI-2**
+(`01_AI_Recommendations` Sheets + Telegram surface) remains gated behind Decision 5.
 
 ### Pre-pipeline Unified Auto-Sync Supervisor
 

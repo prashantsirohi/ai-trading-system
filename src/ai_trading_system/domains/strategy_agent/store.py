@@ -502,5 +502,321 @@ class AgentStrategyStore:
                 )
             )
 
+    def list_decisions_for_maturation(
+        self,
+        *,
+        as_of_session: str | None = None,
+        strategy_hash: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List non-skipped decisions joined with run metadata for outcome maturation."""
+        if not self.db_path.exists():
+            return []
+        clauses = ["r.validation_status <> 'SKIPPED'"]
+        params: list[Any] = []
+        if as_of_session is not None:
+            clauses.append("d.session <= ?")
+            params.append(as_of_session)
+        if strategy_hash is not None:
+            clauses.append("d.strategy_hash = ?")
+            params.append(strategy_hash)
+        where_sql = " AND ".join(clauses)
+        with self._reader() as conn:
+            return _rows_to_dicts(
+                conn.execute(
+                    f"""
+                    SELECT d.*, r.agent_version, r.market_regime,
+                           r.validation_status, r.llm_status
+                    FROM daily_agent_decision d
+                    JOIN daily_agent_run r USING (agent_run_id)
+                    WHERE {where_sql}
+                    ORDER BY d.session ASC, d.exchange, d.symbol, d.decision_id
+                    """,
+                    params,
+                )
+            )
+
+    def upsert_m2_outcomes(self, rows: list[dict[str, Any]]) -> int:
+        """Persist M2 decision outcomes without repainting terminal matured rows."""
+        if not rows:
+            return 0
+        self.ensure_schema()
+        now = _utc_now()
+        terminal = {"MATURED", "PARTIAL_MATURED", "JUMP_EXCLUDED"}
+        written = 0
+        with self._writer() as conn:
+            conn.execute("BEGIN TRANSACTION")
+            try:
+                for row in rows:
+                    existing = conn.execute(
+                        """
+                        SELECT status FROM decision_outcome
+                        WHERE decision_id = ? AND horizon = ?
+                        """,
+                        [str(row["decision_id"]), int(row["horizon"])],
+                    ).fetchone()
+                    if existing is not None and str(existing[0]) in terminal:
+                        continue
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO decision_outcome (
+                            decision_id, horizon, entry_anchor_date, entry_price,
+                            terminal_date, raw_return_pct, nifty_excess_pct,
+                            mfe_pct, mae_pct, invalidation_touched, status, evaluated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            str(row["decision_id"]),
+                            int(row["horizon"]),
+                            row.get("entry_anchor_date"),
+                            row.get("entry_price"),
+                            row.get("terminal_date"),
+                            row.get("raw_return_pct"),
+                            row.get("nifty_excess_pct"),
+                            row.get("mfe_pct"),
+                            row.get("mae_pct"),
+                            row.get("invalidation_touched"),
+                            str(row["status"]),
+                            row.get("evaluated_at") or now,
+                        ],
+                    )
+                    written += 1
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return written
+
+    def upsert_diagnostic_outcomes(self, rows: list[dict[str, Any]]) -> int:
+        """Persist secondary universe-median diagnostics without repainting terminal rows."""
+        if not rows:
+            return 0
+        self.ensure_schema()
+        now = _utc_now()
+        terminal = {"MATURED", "JUMP_EXCLUDED"}
+        written = 0
+        with self._writer() as conn:
+            conn.execute("BEGIN TRANSACTION")
+            try:
+                for row in rows:
+                    existing = conn.execute(
+                        """
+                        SELECT status FROM decision_outcome_diagnostic
+                        WHERE decision_id = ? AND horizon = ?
+                        """,
+                        [str(row["decision_id"]), int(row["horizon"])],
+                    ).fetchone()
+                    if existing is not None and str(existing[0]) in terminal:
+                        continue
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO decision_outcome_diagnostic (
+                            decision_id, horizon, decision_close_date,
+                            decision_close_price, terminal_date, raw_return_pct,
+                            universe_median_pct, universe_excess_pct, status, evaluated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            str(row["decision_id"]),
+                            int(row["horizon"]),
+                            row.get("decision_close_date"),
+                            row.get("decision_close_price"),
+                            row.get("terminal_date"),
+                            row.get("raw_return_pct"),
+                            row.get("universe_median_pct"),
+                            row.get("universe_excess_pct"),
+                            str(row["status"]),
+                            row.get("evaluated_at") or now,
+                        ],
+                    )
+                    written += 1
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return written
+
+    def get_m2_outcomes(
+        self,
+        *,
+        strategy_hash: str | None = None,
+        agent_version: str | None = None,
+        as_of_session: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query persisted M2 outcomes joined with decision and run context."""
+        if not self.db_path.exists():
+            return []
+        clauses = ["1 = 1"]
+        params: list[Any] = []
+        if strategy_hash is not None:
+            clauses.append("d.strategy_hash = ?")
+            params.append(strategy_hash)
+        if agent_version is not None:
+            clauses.append("r.agent_version = ?")
+            params.append(agent_version)
+        if as_of_session is not None:
+            clauses.append("d.session <= ?")
+            params.append(as_of_session)
+        where_sql = " AND ".join(clauses)
+        with self._reader() as conn:
+            return _rows_to_dicts(
+                conn.execute(
+                    f"""
+                    SELECT o.*, d.session, d.exchange, d.symbol, d.portfolio_scope,
+                           d.decision_kind, d.selection_source, d.in_dossier, d.action,
+                           d.queue_source, d.confidence, d.lane_confluence,
+                           d.strategy_hash, d.role, r.agent_version, r.market_regime,
+                           r.validation_status
+                    FROM decision_outcome o
+                    JOIN daily_agent_decision d USING (decision_id)
+                    JOIN daily_agent_run r USING (agent_run_id)
+                    WHERE {where_sql}
+                    ORDER BY o.horizon, d.session, d.exchange, d.symbol, d.decision_id
+                    """,
+                    params,
+                )
+            )
+
+    def get_diagnostic_outcomes(
+        self,
+        *,
+        strategy_hash: str | None = None,
+        as_of_session: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query secondary universe-median diagnostics joined with decision context."""
+        if not self.db_path.exists():
+            return []
+        clauses = ["1 = 1"]
+        params: list[Any] = []
+        if strategy_hash is not None:
+            clauses.append("d.strategy_hash = ?")
+            params.append(strategy_hash)
+        if as_of_session is not None:
+            clauses.append("d.session <= ?")
+            params.append(as_of_session)
+        where_sql = " AND ".join(clauses)
+        with self._reader() as conn:
+            return _rows_to_dicts(
+                conn.execute(
+                    f"""
+                    SELECT o.*, d.session, d.exchange, d.symbol, d.portfolio_scope,
+                           d.decision_kind, d.selection_source, d.action,
+                           d.strategy_hash, r.agent_version, r.market_regime
+                    FROM decision_outcome_diagnostic o
+                    JOIN daily_agent_decision d USING (decision_id)
+                    JOIN daily_agent_run r USING (agent_run_id)
+                    WHERE {where_sql}
+                    ORDER BY o.horizon, d.session, d.exchange, d.symbol, d.decision_id
+                    """,
+                    params,
+                )
+            )
+
+    def record_weekly_review(
+        self,
+        review_record: dict[str, Any],
+        proposal_record: dict[str, Any] | None = None,
+    ) -> str:
+        """Persist one weekly review run and optional backlog change proposal."""
+        self.ensure_schema()
+        now = _utc_now()
+        review_run_id = str(review_record["review_run_id"])
+        with self._writer() as conn:
+            conn.execute("BEGIN TRANSACTION")
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO weekly_review_run (
+                        review_run_id, as_of_session, strategy_hash, scoreboard_hash,
+                        evidence_status, report_path, model, prompt_hash,
+                        response_hash, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        review_run_id,
+                        str(review_record["as_of_session"]),
+                        str(review_record["strategy_hash"]),
+                        str(review_record["scoreboard_hash"]),
+                        str(review_record["evidence_status"]),
+                        review_record.get("report_path"),
+                        review_record.get("model"),
+                        review_record.get("prompt_hash"),
+                        review_record.get("response_hash"),
+                        review_record.get("created_at") or now,
+                    ],
+                )
+                if proposal_record is not None:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO strategy_change_proposal (
+                            proposal_id, review_run_id, from_strategy_hash,
+                            proposed_version, proposed_policy_hash, proposed_spec_yaml,
+                            diff_json, evidence_summary_json, evidence_status,
+                            decision, decided_at, decision_note, created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            str(proposal_record["proposal_id"]),
+                            review_run_id,
+                            str(proposal_record["from_strategy_hash"]),
+                            int(proposal_record["proposed_version"]),
+                            str(proposal_record["proposed_policy_hash"]),
+                            str(proposal_record["proposed_spec_yaml"]),
+                            str(proposal_record["diff_json"]),
+                            str(proposal_record["evidence_summary_json"]),
+                            str(proposal_record["evidence_status"]),
+                            str(proposal_record["decision"]),
+                            proposal_record.get("decided_at"),
+                            proposal_record.get("decision_note"),
+                            proposal_record.get("created_at") or now,
+                        ],
+                    )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return review_run_id
+
+    def get_weekly_review(self, review_run_id: str) -> dict[str, Any] | None:
+        """Fetch one weekly review run record."""
+        if not self.db_path.exists():
+            return None
+        with self._reader() as conn:
+            rows = _rows_to_dicts(
+                conn.execute(
+                    "SELECT * FROM weekly_review_run WHERE review_run_id = ?",
+                    [review_run_id],
+                )
+            )
+        return rows[0] if rows else None
+
+    def list_proposals(self, decision: str | None = None) -> list[dict[str, Any]]:
+        """List strategy change proposals ordered newest first."""
+        if not self.db_path.exists():
+            return []
+        with self._reader() as conn:
+            if decision is not None:
+                return _rows_to_dicts(
+                    conn.execute(
+                        """
+                        SELECT * FROM strategy_change_proposal
+                        WHERE decision = ?
+                        ORDER BY created_at DESC
+                        """,
+                        [decision],
+                    )
+                )
+            return _rows_to_dicts(
+                conn.execute(
+                    """
+                    SELECT * FROM strategy_change_proposal
+                    ORDER BY created_at DESC
+                    """
+                )
+            )
+
 
 __all__ = ["AgentStrategyStore"]

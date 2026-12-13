@@ -731,6 +731,23 @@ PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.strategy_agent.cl
 Key flags: `--run-id`, `--pipeline-exit-code`, `--strategy-path`,
 `--deterministic-only`, `--include-actual-journal` (explicit opt-in to send
 read-only `trade_journal.duckdb` holdings), `--no-cache`, `--no-persist`,
-`--output-dir`, `--db-path`, `--json`. Set `AI_ADVISOR_ENABLED=1` when invoking
-`./scripts/run_daily_shadow.sh` to run the advisor non-blocking after shadow
-runs. See [AI strategy agent plan](../development/ai_strategy_agent_plan.md).
+`--output-dir`, `--db-path`, `--json`. `scripts/com.aitradingsystem.evening_run.plist.template`
+sets `AI_ADVISOR_ENABLED=1` by default (or set `AI_ADVISOR_ENABLED=1` manually
+with `./scripts/run_daily_shadow.sh`) to run the advisor non-blocking after
+shadow runs.
+
+`ai-trading-weekly-review` (or `python -m ai_trading_system.domains.strategy_agent.weekly_cli`)
+runs the **AI-3** M2 deterministic outcome maturation, separate secondary
+diagnostic scoreboard (`decision_outcome_diagnostic`), M2 evidence gate, and
+Weekend Strategy Critic (`weekly_strategy_review.md` + `PENDING` backlog
+`strategy_change_proposal` rows, leaving Champion `strategy_v1.yaml` unchanged):
+
+```bash
+PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.strategy_agent.weekly_cli --deterministic-only --json
+PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.strategy_agent.weekly_cli --as-of-date <YYYY-MM-DD> --json
+```
+
+Key flags: `--as-of-date`, `--strategy-path`, `--data-domain`, `--project-root`,
+`--ohlcv-db-path`, `--db-path`, `--output-dir`, `--deterministic-only`,
+`--include-actual-journal`, `--no-persist`, `--json`.
+See [AI strategy agent plan](../development/ai_strategy_agent_plan.md).

@@ -98,6 +98,7 @@ ai-trading-research-screener = "ai_trading_system.domains.research_screener.cli:
 ai-trading-annual-report-discovery = "ai_trading_system.domains.research_screener.annual_report_service:main"
 ai-trading-jcurve = "ai_trading_system.domains.research_screener.jcurve.cli:main"
 ai-trading-daily-advisor = "ai_trading_system.domains.strategy_agent.cli:main"
+ai-trading-weekly-review = "ai_trading_system.domains.strategy_agent.weekly_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -25,18 +25,20 @@ llm_brain:
     max_output_tokens: 4000
     temperature: 0.25
   daily_strategy_advisor:
-    primary: deepseek/deepseek-v4-flash
-    fallback: qwen/qwen3-235b-a22b-2507
+    primary: z-ai/glm-5.4
+    fallback: deepseek/deepseek-v4-pro
     max_input_tokens: 32000
-    max_output_tokens: 3600
+    max_output_tokens: 10000
     temperature: 0.0
+    reasoning_effort: low
     max_cost_usd: 0.50
     max_latency_seconds: 120.0
   weekly_strategy_review:
-    primary: deepseek/deepseek-v4-pro
-    fallback: qwen/qwen3-235b-a22b-2507
+    primary: z-ai/glm-5.4
+    fallback: deepseek/deepseek-v4-pro
     max_input_tokens: 48000
-    max_output_tokens: 4500
+    max_output_tokens: 12000
     temperature: 0.0
+    reasoning_effort: medium
     max_cost_usd: 3.00
     max_latency_seconds: 600.0
