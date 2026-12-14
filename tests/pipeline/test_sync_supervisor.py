@@ -193,10 +193,6 @@ def test_preflight_checks_telegram_alert_and_secret_redaction(monkeypatch, tmp_p
         encoding="utf-8",
     )
 
-    class FailingDhan:
-        def ensure_valid_token(self):
-            return None
-
     class FakeCreds:
         valid = False
         refresh_token = "rt"
@@ -218,14 +214,13 @@ def test_preflight_checks_telegram_alert_and_secret_redaction(monkeypatch, tmp_p
         local_publish=False,
         verify_live_auth=True,
         market_intel_db_path=mi_db,
-        dhan_manager_factory=FailingDhan,
         http_get=lambda *_a, **_kw: FakeResp(),
         sheets_credentials_loader=lambda _p, _s: FakeCreds(),
         sheets_request_factory=lambda: object(),
     )
 
     assert report["status"] == "action_required"
-    assert report["checks"]["dhan_auth"]["status"] == "action_required"
+    assert "dhan_auth" not in report["checks"]
     assert report["checks"]["screener_auth"]["status"] == "needs_relogin"
     assert report["checks"]["google_sheets_auth"]["status"] == "ok"
     assert report["checks"]["market_intel_freshness"]["status"] == "down"
@@ -240,7 +235,7 @@ def test_preflight_checks_telegram_alert_and_secret_redaction(monkeypatch, tmp_p
     alert_res = sync_supervisor.send_preflight_telegram_alert(report, telegram_factory=FakeTelegram)
     assert alert_res["sent"] is True
     assert len(sent_messages) == 1
-    assert "dhan_auth" in sent_messages[0]
+    assert "dhan_auth" not in sent_messages[0]
     assert "market_intel_freshness" in sent_messages[0]
     # Secrets must never appear in report or Telegram alert.
     serialized = json.dumps(report) + sent_messages[0]

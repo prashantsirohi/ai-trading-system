@@ -1137,8 +1137,8 @@ backlog status without mutating the active Champion `strategy_v1.yaml`. **AI-2**
 runs a pre-pipeline sync supervisor (`ai_trading_system.pipeline.sync_supervisor`)
 before opening any deterministic pipeline stage:
 
-1. **Preflight auth & source health check:** verifies `DhanTokenManager.ensure_valid_token()`,
-   Screener Playwright session cookie validity, Google Sheets OAuth token refresh,
+1. **Preflight auth & source health check:** verifies Screener Playwright session
+   cookie validity, Google Sheets OAuth token refresh,
    and `market_intel.duckdb` heartbeat/latest event timestamp. When manual intervention
    is needed (and not suppressed by `--local-publish`), it sends one consolidated
    Telegram alert without printing credentials.

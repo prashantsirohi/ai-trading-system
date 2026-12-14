@@ -3,9 +3,9 @@
 Runs external acquisition, due-date universe maintenance, and preflight auth/
 source health checks *before* opening the offline deterministic pipeline:
 
-1. Preflight Auth & Source Health Check (Dhan token, Screener session/creds,
-   Google Sheets OAuth refresh, market_intel freshness) with one actionable
-   Telegram alert when manual login/OTP/collector action is needed.
+1. Preflight Auth & Source Health Check (Screener session/creds, Google Sheets
+   OAuth refresh, market_intel freshness) with one actionable Telegram alert
+   when manual login/collector action is needed.
 2. Due-Date Universe Maintenance (``universe_refresh --apply`` with bounded
    retries and graceful degradation if upstream throttles).
 3. Event-Driven + Cadence-Aware Fundamentals Sync:
@@ -50,7 +50,6 @@ from ai_trading_system.domains.fundamentals.screener_sync import (
     run_unified_sync,
 )
 from ai_trading_system.domains.ingest import universe_refresh
-from ai_trading_system.domains.ingest.token_manager import DhanTokenManager
 from ai_trading_system.domains.publish.channels.google_sheets_manager import GoogleSheetsManager
 from ai_trading_system.domains.publish.channels.telegram import TelegramReporter
 from ai_trading_system.integrations import market_intel_client
@@ -261,19 +260,17 @@ def run_preflight_checks(
     verify_live_auth: bool = True,
     market_intel_db_path: str | Path | None = None,
     market_intel_max_stale_min: int = DEFAULT_MARKET_INTEL_MAX_STALE_MIN,
-    dhan_manager_factory: Callable[[], Any] | None = None,
     http_get: Callable[..., Any] | None = None,
     sheets_credentials_loader: Callable[[Path, list[str]], Any] | None = None,
     sheets_request_factory: Callable[[], Any] | None = None,
     market_intel_checker: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Verify Dhan, Screener, Google Sheets OAuth, and market_intel health without leaking secrets."""
+    """Verify Screener, Google Sheets OAuth, and market_intel health without leaking secrets."""
     root = canonicalize_project_root(project_root)
     load_project_env(root)
     paths = get_domain_paths(project_root=root, data_domain="operational")
 
     checks: dict[str, dict[str, Any]] = {
-        "dhan_auth": _check_dhan_auth(dhan_manager_factory=dhan_manager_factory),
         "screener_auth": _check_screener_auth(
             storage_state_path=paths.fundamentals_dir / "cache" / "screener_auth_state.json",
             verify_live_auth=verify_live_auth,
@@ -305,35 +302,6 @@ def run_preflight_checks(
         "action_required": action_required,
         "degraded": degraded,
         "checks": checks,
-    }
-
-
-def _check_dhan_auth(*, dhan_manager_factory: Callable[[], Any] | None = None) -> dict[str, Any]:
-    if not os.getenv("DHAN_CLIENT_ID"):
-        return {
-            "status": "not_configured",
-            "detail": "DHAN_CLIENT_ID is not set; skipping Dhan token verification",
-            "remediation": None,
-        }
-    try:
-        manager = (dhan_manager_factory or DhanTokenManager)()
-        token = manager.ensure_valid_token()
-    except Exception as exc:  # noqa: BLE001
-        return {
-            "status": "action_required",
-            "detail": f"Dhan token check failed: {type(exc).__name__}: {exc}",
-            "remediation": "Verify DHAN_TOTP / DHAN_PIN in .env or regenerate Dhan access token",
-        }
-    if token:
-        return {
-            "status": "ok",
-            "detail": "Valid Dhan token confirmed",
-            "remediation": None,
-        }
-    return {
-        "status": "action_required",
-        "detail": "Unable to obtain or renew a valid Dhan access token",
-        "remediation": "Verify DHAN_TOTP / DHAN_PIN in .env or regenerate Dhan access token",
     }
 
 
