@@ -37,13 +37,13 @@ Telegram has its own retry layer on top: `TELEGRAM_SEND_ATTEMPTS` (default `1`, 
 
 | Channel key | Module | Input artifact(s) | External destination | Role (blocking) | Dedupe key | Retry | Failure behavior |
 |---|---|---|---|---|---|---|---|
-| `google_sheets_dashboard` | `domains/publish/channels/google_sheets.py` + `dashboard.py` | `dashboard_payload` JSON + compact views from rank artifacts | Google Sheet fixed tabs: `01_Daily_Report`, `04_Sector_Leadership`, `05_Market_Breadth`, `06_Investigator` | `publish_optional` (**non-blocking**) | sha256(channel + rank artifact hash + event_hashes) | 3 attempts, exponential backoff | Logged in `metadata["non_blocking_failures"]`; artifacts remain authoritative |
+| `google_sheets_dashboard` | `domains/publish/dashboard.py` | `sector_dashboard` / `sector_rotation` rank artifacts + operational breadth | Google Sheet `04_Sector_Leadership`, `05_Market_Breadth`; hides (never deletes) retired tabs | `publish_optional` (**non-blocking**) | sha256(channel + rank artifact hash + event_hashes) | 3 attempts, exponential backoff | Logged in `metadata["non_blocking_failures"]`; artifacts remain authoritative |
 | `google_sheets_watchlist` | `channels/google_sheets.py::publish_watchlist_candidates` | `watchlist_candidates` + `decision_bundle` | Google Sheet `02_Watchlist_Current` | `publish_optional` (**non-blocking**) | sha256(channel + rank hash) | 3, expo | Logged in `metadata["non_blocking_failures"]` |
 | `google_sheets_portfolio` | `pipeline/daily_pipeline.run_portfolio_analysis` | Live YF lookups + portfolio input rows | Google Sheet `03_Portfolio` | `publish_optional` (**non-blocking**) | sha256(channel + rank hash) | 3, expo | Logged in `metadata["non_blocking_failures"]`; stage continues |
-| `google_sheets_decision` | `domains/publish/channels/decision.py` | verified `daily_review` pack + `dashboard_payload` summary + optional `queue_scoreboard.csv` | Google Sheet `00_Decision` (generated, first tab) | `publish_optional` (**non-blocking**) | sha256(channel + rank hash + daily-review and scoreboard hashes) | 3, expo | Logged in `metadata["non_blocking_failures"]`; prior tab untouched |
+| `google_sheets_today` | `domains/publish/channels/today.py` | `ranked_signals`, `dashboard_payload`, `execute.paper_book`, sync freshness, read-only registry lookup (no research artifacts) | Google Sheet `00_Today` (generated, first tab) | `publish_optional` (**non-blocking**) | sha256(channel + rank hash) | 3, expo | Logged in `metadata["non_blocking_failures"]`; prior tab untouched |
 | `google_sheets_publish_log` | `channels/google_sheets.py::publish_run_log_sheet` | Completed channel delivery targets | Google Sheet `99_Run_Log` | `publish_optional` (**non-blocking**) | not delivery-managed; appended after channel deliveries | best effort | Logged in `metadata["non_blocking_failures"]` |
 | `quantstats_dashboard_tearsheet` | `channels/quantstats.py::publish_dashboard_quantstats_tearsheet` (`publish.py:503-542`) | Historical rank artifacts under `pipeline_runs/`, latest rank/breakout/sector DFs | Local HTML/PDF tear sheet under reports dir | `publish_of_record` (**blocking**) | sha256(channel + rank hash) | 3, expo | Raises unless error is one of `{insufficient_rank_history_for_tearsheet, pipeline_runs_dir_missing, quantstats_not_available}` and `quantstats_required=False` (default) — then `status="skipped"` (`publish.py:524-537`) |
-| `telegram_summary` | `channels/telegram.py::TelegramReporter.send_message` (`publish.py:554-593`) | `ranked_signals`, `decision_bundle.telegram_digest` or `insight_telegram_summary`, `watchlist_candidates`, weekly intel | Telegram chat (`TELEGRAM_CHAT_ID`) via Bot API | `informational` (**blocking**) | sha256(channel + rank hash + event_hashes) | Outer: 3 attempts; inner Telegram client: `TELEGRAM_SEND_ATTEMPTS` per call | Raises on final failure; precheck failure (DNS) reported in `last_health_check` |
+| `telegram_summary` | `channels/telegram.py::TelegramReporter.send_message` (`publish.py:554-593`) | `00_Today` page data: `ranked_signals`, `dashboard_payload`, `execute.paper_book`, sync freshness, registry lookup | Telegram chat (`TELEGRAM_CHAT_ID`) via Bot API | `informational` (**blocking**) | sha256(channel + rank hash + event_hashes) | Outer: 3 attempts; inner Telegram client: `TELEGRAM_SEND_ATTEMPTS` per call | Raises on final failure; precheck failure (DNS) reported in `last_health_check` |
 | `weekly_pdf` | `channels/weekly_pdf/channel.py::publish_weekly_pdf` (`publish.py:544-552`) | Weekly intel + rank/breakout/sector/pattern history (`weekly_pdf/data_loader.py`) | Local HTML + optional PDF under `<attempt_dir>/weekly_pdf/` | `informational` (**blocking**) | bypasses dedupe (`publish.py:356-360`) | 3, expo | Raises on hard error; PDF-only failure recorded in `pdf_error` without raising (`channel.py:24-36`) |
 | `local_summary` | `channels/watchlist_digest.py::render_watchlist_markdown` (`publish.py:363-380`) | `watchlist_candidates` | Local `watchlist_digest.md` under attempt dir | `diagnostic` (**blocking** when enabled) | sha256(channel + rank hash) | 3, expo | Only registered when `context.params["local_publish"]=True` (`publish.py:336-337`) |
 
@@ -53,7 +53,7 @@ Telegram has its own retry layer on top: `TELEGRAM_SEND_ATTEMPTS` (default `1`, 
 
 ### Watchlist digest module
 
-`channels/watchlist_digest.py` exports `render_watchlist_markdown` and `render_watchlist_telegram`. It is consumed by `local_summary` (`publish.py:369-374`) and by `telegram_summary` to append a watchlist tail to the message (`publish.py:578-582`); it does not register its own channel.
+`channels/watchlist_digest.py` exports `render_watchlist_markdown` and `render_watchlist_telegram`. It is consumed by `local_summary` (`publish.py:369-374`); it does not register its own channel.
 
 ## OAuth and authentication
 
@@ -66,7 +66,7 @@ Authentication order in `_authenticate` (`google_sheets_manager.py:61-100`):
 
 Scopes (`google_sheets_manager.py:28-31`): `https://www.googleapis.com/auth/spreadsheets`, `https://www.googleapis.com/auth/drive`.
 
-The spreadsheet ID comes from `GOOGLE_SPREADSHEET_ID` (`google_sheets.py:20-25`, `runtime_config.py:79`). The visible operator workbook is pruned to `01_Daily_Report`, `02_Watchlist_Current`, `03_Portfolio`, `04_Sector_Leadership`, `05_Market_Breadth`, `06_Investigator`, and `99_Run_Log`; legacy raw/date tabs are deleted when dashboard publish succeeds.
+The spreadsheet ID comes from `GOOGLE_SPREADSHEET_ID` (`google_sheets.py:20-25`, `runtime_config.py:79`). The visible operator workbook is `00_Today`, `02_Watchlist_Current`, `03_Portfolio`, `04_Sector_Leadership` and `05_Market_Breadth` (plus the user's own note tabs); every other tab the code wrote is hidden when dashboard publish runs. Nothing is deleted.
 
 ### Telegram (`channels/telegram.py`)
 

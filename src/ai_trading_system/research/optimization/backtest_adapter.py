@@ -20,7 +20,7 @@ from ai_trading_system.domains.strategy import (
     to_ranking_weights,
     to_risk_policy_config,
 )
-from ai_trading_system.domains.risk.config import RiskPolicyConfig
+from ai_trading_system.domains.risk.config import RiskPolicyConfig, apply_regime_limits
 from ai_trading_system.research.backtesting import EngineBacktestRunner
 from ai_trading_system.research.backtesting.engine_runner import BacktestResult
 from ai_trading_system.research.backtesting.research_loader import (
@@ -57,8 +57,9 @@ def run_backtest(
     )
     base_risk_config = to_risk_policy_config(pack)
     profile_by_date: dict[date, RegimeProfile] = {}
+    shortlist_by_date = None
     if regime_profile_path:
-        ranked_by_date, profile_by_date = _apply_regime_rank_controls(
+        shortlist_by_date, profile_by_date = _apply_regime_rank_controls(
             ranked_by_date,
             project_root=Path(project_root),
             regime_rules_path=regime_rules_path,
@@ -75,7 +76,7 @@ def run_backtest(
             for d, profile in profile_by_date.items()
         },
     )
-    return runner.run(ranked_by_date)
+    return runner.run(ranked_by_date, candidates_by_date=shortlist_by_date)
 
 
 def _apply_regime_rank_controls(
@@ -136,26 +137,15 @@ def _filter_rank_frame(frame: pd.DataFrame, profile: RegimeProfile) -> pd.DataFr
     score_col = "composite_score_adjusted" if "composite_score_adjusted" in output.columns else "composite_score"
     if score_col in output.columns:
         output = output.loc[pd.to_numeric(output[score_col], errors="coerce").fillna(0.0) >= profile.min_score].copy()
-    if "eligible_rank" in output.columns:
-        output = output.sort_values("eligible_rank", kind="stable")
-    elif "rank" in output.columns:
-        output = output.sort_values("rank", kind="stable")
+    if "rank_position" in output.columns:
+        output = output.sort_values("rank_position", kind="stable")
     return output.head(profile.rank_top_n).reset_index(drop=True)
 
 
 def _risk_config_from_profile(base: RiskPolicyConfig, profile: RegimeProfile) -> RiskPolicyConfig:
+    limited = apply_regime_limits(base, profile)
     return replace(
-        base,
+        limited,
         name=f"{base.name}_{profile.name}_{profile.regime}",
         stop=replace(base.stop, atr_multiple=profile.atr_stop_mult),
-        constraints=replace(
-            base.constraints,
-            max_concurrent_positions=profile.max_positions,
-            max_stock_weight_pct=profile.max_single_stock_weight * 100.0,
-            max_sector_exposure_pct=profile.max_sector_exposure * 100.0,
-        ),
-        sizing=replace(
-            base.sizing,
-            max_position_pct=profile.max_single_stock_weight * 100.0,
-        ),
     )

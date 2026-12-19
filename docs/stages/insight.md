@@ -14,7 +14,7 @@ Deterministic enrichment stage. Combines rank/breakout/pattern/sector/dashboard 
 ## Entrypoints
 
 - Stage wrapper: [`src/ai_trading_system/pipeline/stages/insight.py::InsightStage`](../../src/ai_trading_system/pipeline/stages/insight.py)
-- Runs after `execute`, before `narrative` (`PIPELINE_ORDER` in [`pipeline/orchestrator.py:41`](../../src/ai_trading_system/pipeline/orchestrator.py))
+- Research stage: runs after `events`, before `narrative` (`PIPELINE_ORDER` in [`pipeline/orchestrator.py:41`](../../src/ai_trading_system/pipeline/orchestrator.py))
 - Invoked by `ai-trading-pipeline`
 
 ## Input data

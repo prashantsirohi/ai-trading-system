@@ -881,12 +881,69 @@ def deduplicate_quarantine_rows(
             conn.close()
 
 
+# A quarantine row may resolve only when _catalog holds a trusted, undisputed bar for the same
+# symbol, exchange and date. Shared by the ingest callers and the one-time reconcile command.
+QUARANTINE_OPEN_STATUSES = ("active", "observed")
+TRUSTED_BAR_STATUSES = ("trusted_primary", "trusted_repaired")
+QUARANTINE_TRUSTED_BAR_MATCH = """
+    c.symbol_id = q.symbol_id
+    AND c.exchange = q.exchange
+    AND CAST(c.timestamp AS DATE) = q.trade_date
+"""
+QUARANTINE_RESOLVABLE_CONDITION = f"""
+    q.status IN ({", ".join(repr(x) for x in QUARANTINE_OPEN_STATUSES)})
+    AND EXISTS (
+        SELECT 1 FROM _catalog c
+        WHERE {QUARANTINE_TRUSTED_BAR_MATCH}
+          AND c.validation_status IN ({", ".join(repr(x) for x in TRUSTED_BAR_STATUSES)})
+          AND NOT COALESCE(c.provider_discrepancy_flag, FALSE)
+    )
+"""
+
+
+def resolve_trusted_quarantine(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    note: str | None = None,
+    restrict_to_registered_rows: bool = False,
+) -> int:
+    """Resolve open quarantine rows backed by a trusted bar; returns rows updated.
+
+    With restrict_to_registered_rows, only keys in the registered `resolved_rows` view qualify.
+    """
+    if not _table_columns(conn, "_catalog"):
+        return 0  # no bars at all, so nothing can be trusted
+    restriction = (
+        """AND EXISTS (
+            SELECT 1 FROM resolved_rows r
+            WHERE r.symbol_id = q.symbol_id AND r.exchange = q.exchange
+              AND CAST(r.trade_date AS DATE) = q.trade_date
+        )"""
+        if restrict_to_registered_rows
+        else ""
+    )
+    updated = conn.execute(
+        f"""
+        UPDATE _catalog_quarantine AS q
+        SET status = 'resolved',
+            resolved_at = CURRENT_TIMESTAMP,
+            note = COALESCE(?, q.note)
+        WHERE {QUARANTINE_RESOLVABLE_CONDITION}
+        {restriction}
+        RETURNING 1
+        """,
+        [note],
+    ).fetchall()
+    return int(len(updated))
+
+
 def resolve_quarantine_for_rows(
     db_path_or_conn: duckdb.DuckDBPyConnection | str | Path,
     rows: pd.DataFrame,
     *,
     note: str | None = None,
 ) -> int:
+    """Callers must have upserted `rows` into _catalog (with validation_status) before calling."""
     if rows is None or rows.empty:
         return 0
     frame = rows.copy(deep=True)
@@ -904,22 +961,7 @@ def resolve_quarantine_for_rows(
     try:
         ensure_data_trust_schema(conn)
         conn.register("resolved_rows", frame)
-        updated = conn.execute(
-            """
-            UPDATE _catalog_quarantine
-            SET status = 'resolved',
-                resolved_at = CURRENT_TIMESTAMP,
-                note = COALESCE(?, note)
-            FROM resolved_rows
-            WHERE _catalog_quarantine.symbol_id = resolved_rows.symbol_id
-              AND _catalog_quarantine.exchange = resolved_rows.exchange
-              AND _catalog_quarantine.trade_date = CAST(resolved_rows.trade_date AS DATE)
-              AND _catalog_quarantine.status = 'active'
-            RETURNING 1
-            """,
-            [note],
-        ).fetchall()
-        return int(len(updated))
+        return resolve_trusted_quarantine(conn, note=note, restrict_to_registered_rows=True)
     finally:
         if should_close:
             conn.close()

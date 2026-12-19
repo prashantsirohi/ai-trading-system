@@ -55,6 +55,7 @@ from ai_trading_system.domains.publish.channels.telegram import TelegramReporter
 from ai_trading_system.integrations import market_intel_client
 from ai_trading_system.interfaces.cli.healthcheck import check_market_intel
 from ai_trading_system.interfaces.cli.resolve_shadow_session import resolve_session
+from ai_trading_system.pipeline.registry import RegistryStore
 from ai_trading_system.platform.db.paths import (
     canonicalize_project_root,
     get_domain_paths,
@@ -1054,6 +1055,19 @@ def resolve_catchup_eligible_session(
     return latest_closed
 
 
+def _session_runs(control_plane_path: Path, session: date) -> list[dict[str, Any]]:
+    """Newest-first runs for ``session`` with core/research status; [] if unreadable."""
+    if not control_plane_path.exists():
+        return []
+    try:
+        registry = RegistryStore(
+            control_plane_path.parent, db_path=control_plane_path, initialize=False, allow_migrations=False
+        )
+        return registry.session_runs(run_date=session.isoformat())
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def is_session_completed(
     *,
     control_plane_path: Path,
@@ -1062,26 +1076,11 @@ def is_session_completed(
 ) -> tuple[bool, str]:
     """Check whether ``session`` has already completed in control_plane or catchup_state."""
     session_iso = session.isoformat()
-    if control_plane_path.exists():
-        try:
-            conn = duckdb.connect(str(control_plane_path), read_only=True)
-            try:
-                row = conn.execute(
-                    """
-                    SELECT run_id
-                    FROM pipeline_run
-                    WHERE CAST(run_date AS DATE) = CAST(? AS DATE)
-                      AND lower(trim(status)) = ?
-                    LIMIT 1
-                    """,
-                    [session_iso, "completed"],
-                ).fetchone()
-                if row is not None:
-                    return True, "control_plane_completed"
-            finally:
-                conn.close()
-        except Exception:  # noqa: BLE001
-            pass
+    if any(
+        run["core"] == "completed" and run["research"] in {"completed", "not_expected"}
+        for run in _session_runs(control_plane_path, session)
+    ):
+        return True, "control_plane_completed"
 
     if catchup_state_path.exists():
         try:
@@ -1134,19 +1133,27 @@ def evaluate_catchup_decision(
             "eligible_session": session_iso,
         }
 
+    # Core incomplete -> run everything; core complete but research not -> research
+    # only for that run id. Each has its own attempt count and cooldown.
+    core_run = next((run for run in _session_runs(control_plane_path, eligible) if run["core"] == "completed"), None)
+    mode = "research" if core_run else "full"
+    run_id = core_run["run_id"] if core_run else None
+    plan = {"mode": mode, "run_id": run_id, "eligible_session": session_iso}
+
     if catchup_state_path.exists():
         try:
             state = json.loads(catchup_state_path.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001
             state = {}
-        failures = (state.get("failed_attempts") or {}).get(session_iso) or {}
+        bucket = "research_failed_attempts" if mode == "research" else "failed_attempts"
+        failures = (state.get(bucket) or {}).get(session_iso) or {}
         attempts = int(failures.get("attempts") or 0)
         if attempts >= int(max_attempts_per_session):
             return {
                 "should_run": False,
                 "reason": "max_attempts_reached",
                 "attempts": attempts,
-                "eligible_session": session_iso,
+                **plan,
             }
         last_attempt_raw = failures.get("last_attempt_at")
         if last_attempt_raw and float(retry_cooldown_minutes) > 0:
@@ -1161,7 +1168,7 @@ def evaluate_catchup_decision(
                         "reason": "retry_cooldown",
                         "attempts": attempts,
                         "retry_in_minutes": round(float(retry_cooldown_minutes) - elapsed_min, 1),
-                        "eligible_session": session_iso,
+                        **plan,
                     }
             except ValueError:
                 pass
@@ -1169,7 +1176,7 @@ def evaluate_catchup_decision(
     return {
         "should_run": True,
         "reason": "catchup_due",
-        "eligible_session": session_iso,
+        **plan,
     }
 
 
@@ -1180,8 +1187,13 @@ def record_catchup_outcome(
     succeeded: bool,
     exit_code: int,
     now: datetime | None = None,
+    phase: str = "core",
 ) -> dict[str, Any]:
-    """Persist completion or bounded-retry state for catch-up triggers."""
+    """Persist completion or bounded-retry state for catch-up triggers.
+
+    ``phase="research"`` counts a failure against the separate research-only
+    attempts; core failures use ``failed_attempts`` as before.
+    """
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     state: dict[str, Any] = {}
     if catchup_state_path.exists():
@@ -1192,14 +1204,21 @@ def record_catchup_outcome(
 
     completed = [str(s) for s in list(state.get("completed_sessions") or []) if str(s) != session]
     failed_attempts = dict(state.get("failed_attempts") or {})
+    research_failed_attempts = dict(state.get("research_failed_attempts") or {})
 
     if succeeded:
         completed.append(session)
         completed = completed[-30:]
         failed_attempts.pop(session, None)
+        research_failed_attempts.pop(session, None)
     else:
-        prev = dict(failed_attempts.get(session) or {})
-        failed_attempts[session] = {
+        if phase == "research":
+            failed_attempts.pop(session, None)  # core finished; only research is outstanding
+            bucket = research_failed_attempts
+        else:
+            bucket = failed_attempts
+        prev = dict(bucket.get(session) or {})
+        bucket[session] = {
             "attempts": int(prev.get("attempts") or 0) + 1,
             "last_attempt_at": now_utc.isoformat(),
             "last_exit_code": int(exit_code),
@@ -1211,6 +1230,7 @@ def record_catchup_outcome(
         "last_exit_code": int(exit_code),
         "completed_sessions": completed,
         "failed_attempts": failed_attempts,
+        "research_failed_attempts": research_failed_attempts,
     }
     _write_json_atomic(catchup_state_path, updated)
     return updated
@@ -1376,7 +1396,7 @@ def _run_catchup_entrypoint(args: argparse.Namespace, extra_pipeline_args: list[
             else:
                 print(
                     f"[sync-supervisor] catchup skipped session={decision.get('eligible_session')} "
-                    f"reason={decision.get('reason')}",
+                    f"reason={decision.get('reason')} mode={decision.get('mode')} run_id={decision.get('run_id')}",
                     flush=True,
                 )
             return 0
@@ -1386,19 +1406,16 @@ def _run_catchup_entrypoint(args: argparse.Namespace, extra_pipeline_args: list[
                 print(json.dumps({"status": "would_run", **decision}, indent=2, default=str))
             else:
                 print(
-                    f"[sync-supervisor] catchup would_run session={decision.get('eligible_session')}",
+                    f"[sync-supervisor] catchup would_run session={decision.get('eligible_session')} "
+                    f"mode={decision.get('mode')} run_id={decision.get('run_id')}",
                     flush=True,
                 )
             return 0
 
         args.decision_session = args.decision_session or str(decision["eligible_session"])
-        rc = _execute_supervisor_and_pipeline(args, extra_pipeline_args)
-        record_catchup_outcome(
-            supervisor_dir / "catchup_state.json",
-            session=args.decision_session,
-            succeeded=(rc == 0),
-            exit_code=rc,
-        )
+        research_run_id = decision["run_id"] if decision.get("mode") == "research" else None
+        rc = _execute_supervisor_and_pipeline(args, extra_pipeline_args, research_run_id=research_run_id)
+        _record_session_outcome(root, supervisor_dir, args.decision_session, rc, research_run_id)
         return rc
 
     if args.dry_run:
@@ -1411,7 +1428,39 @@ def _run_catchup_entrypoint(args: argparse.Namespace, extra_pipeline_args: list[
         return _evaluate_and_run()
 
 
-def _execute_supervisor_and_pipeline(args: argparse.Namespace, extra_pipeline_args: list[str]) -> int:
+def _record_session_outcome(
+    root: Path, supervisor_dir: Path, session: str, rc: int, research_run_id: str | None
+) -> None:
+    """Record catch-up state from the wrapper's core exit code and the registry's research status."""
+    paths = get_domain_paths(project_root=root, data_domain="operational")
+    runs = _session_runs(paths.root_dir / "control_plane.duckdb", date.fromisoformat(session))
+    run = next((r for r in runs if r["run_id"] == research_run_id), None) if research_run_id else (runs[0] if runs else None)
+    if run is None:  # registry unreadable: fall back to the exit code alone
+        run = {"run_id": research_run_id, "core": "completed" if rc == 0 else "failed", "research": "completed"}
+    research_ok = run["research"] in {"completed", "not_expected"}
+    if research_run_id:
+        phase, succeeded = "research", rc == 0 and research_ok
+    elif rc != 0 or run["core"] != "completed":
+        phase, succeeded = "core", False
+    else:
+        phase, succeeded = ("core" if research_ok else "research"), research_ok
+    if run["core"] == "completed" and not research_ok:
+        print(f"[sync-supervisor] research {run['research']} for run_id={run['run_id']} (core completed)", flush=True)
+    record_catchup_outcome(
+        supervisor_dir / "catchup_state.json",
+        session=session,
+        succeeded=succeeded,
+        exit_code=rc,
+        phase=phase,
+    )
+
+
+def _execute_supervisor_and_pipeline(
+    args: argparse.Namespace, extra_pipeline_args: list[str], research_run_id: str | None = None
+) -> int:
+    if research_run_id:
+        # Research-only catch-up: core is done, so skip universe refresh and fundamentals sync.
+        return _run_wrapper(args, extra_pipeline_args, research_run_id)
     try:
         receipt = run_sync_supervisor(
             project_root=args.project_root,
@@ -1448,6 +1497,10 @@ def _execute_supervisor_and_pipeline(args: argparse.Namespace, extra_pipeline_ar
     if args.sync_only or args.preflight_only or args.dry_run:
         return 0
 
+    return _run_wrapper(args, extra_pipeline_args, None)
+
+
+def _run_wrapper(args: argparse.Namespace, extra_pipeline_args: list[str], research_run_id: str | None) -> int:
     root = canonicalize_project_root(args.project_root)
     shadow_script = root / "scripts" / "run_daily_shadow.sh"
     if not shadow_script.exists():
@@ -1461,6 +1514,9 @@ def _execute_supervisor_and_pipeline(args: argparse.Namespace, extra_pipeline_ar
 
     env = dict(os.environ)
     env["AUTO_SYNC"] = "0"
+    if research_run_id:
+        env["STAGE_SET"] = "research"
+        env["RUN_ID"] = research_run_id
     if args.decision_session and "RUN_DATE" not in env:
         env["RUN_DATE"] = args.decision_session
     proc = subprocess.run(cmd, cwd=root, env=env)

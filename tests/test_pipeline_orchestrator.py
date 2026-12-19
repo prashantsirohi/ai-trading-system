@@ -17,7 +17,9 @@ from ai_trading_system.pipeline.preflight import PreflightChecker
 from ai_trading_system.domains.publish.delivery_manager import PublisherDeliveryManager
 import ai_trading_system.pipeline.orchestrator as orchestrator_module
 from ai_trading_system.pipeline.orchestrator import (
+    CORE_STAGES,
     FEATURE_SUBSTAGES,
+    PIPELINE_ORDER,
     PipelineDurationEstimate,
     PipelineOrchestrator,
     StageDurationEstimate,
@@ -108,7 +110,9 @@ def test_scan_router_coverage_failure_is_nonblocking_for_execution_and_publish(
         run_date="2026-07-15",
         params={"preflight": False, "local_publish": True},
     )
-    assert result["status"] == "completed_with_opportunity_errors"
+    assert result["status"] == "completed"
+    assert result["research_status"] == "failed"
+    assert result["run"]["metadata"]["research_status"]["stage"] == "scan_router"
     assert calls == ["scan_router", "execute", "publish"]
 
 
@@ -368,17 +372,16 @@ def test_stage_boundaries_and_registry_rows(tmp_path: Path) -> None:
     # Either pristine or relaxed completion; both indicate full pipeline success.
     assert result["status"] in ("completed", "completed_with_dq_relaxations")
     assert [stage["stage_name"] for stage in result["stages"]] == [
-        "ingest",
-        *FEATURE_SUBSTAGES,
-        "rank",
+        *CORE_STAGES,
+        "features_valuation",
+        "features_stock_valuation_bands",
+        "features_sector_earnings",
         "investigator",
         "candidates",
         "candidate_tracker",
         "events",
-        "execute",
         "insight",
         "narrative",
-        "publish",
         "perf_tracker",
     ]
     assert registry.count_rows("pipeline_run") == 1
@@ -406,7 +409,7 @@ def test_stage_boundaries_and_registry_rows(tmp_path: Path) -> None:
         row for row in registry.get_stage_runs(result["run_id"])
         if row["stage_name"] in FEATURE_SUBSTAGES
     ]
-    assert [row["stage_name"] for row in feature_rows] == FEATURE_SUBSTAGES
+    assert [row["stage_name"] for row in feature_rows] == [s for s in PIPELINE_ORDER if s in FEATURE_SUBSTAGES]
     assert {row["parent_stage_name"] for row in feature_rows} == {"features"}
 
 
@@ -994,7 +997,10 @@ def test_rank_stage_writes_full_ranked_universe_while_shortlisting_execution_can
     assert rank_calls[0]["eligible_only"] is True
     assert rank_calls[1]["eligible_only"] is False
     assert all(call["exchanges"] == ["NSE", "BSE"] for call in rank_calls)
-    assert [len(frame) for frame in breakout_contexts] == [29, 1]
+    # breakout_scan and breakout_review_scan (a3abad9) each scan every exchange.
+    assert [len(frame) for frame in breakout_contexts] == [29, 1, 29, 1]
+    assert ranked_shortlist["rank_position"].tolist() == list(range(1, 21))
+    assert ranked_universe["rank_position"].tolist() == list(range(1, 31))
     assert set(pd.concat(breakout_contexts)["symbol_id"]) == set(universe["symbol_id"])
     assert pattern_exchanges == ["NSE", "BSE"]
 
@@ -1212,7 +1218,7 @@ def test_publish_failure_can_retry_independently(tmp_path: Path) -> None:
     publish_runs = [row for row in stage_runs if row["stage_name"] == "publish"]
     assert len(publish_runs) == 2
     feature_runs = [row for row in stage_runs if row["stage_name"] in FEATURE_SUBSTAGES]
-    assert [row["stage_name"] for row in feature_runs] == FEATURE_SUBSTAGES
+    assert [row["stage_name"] for row in feature_runs] == [s for s in CORE_STAGES if s in FEATURE_SUBSTAGES]  # publish failed: research never started
     assert all(row["parent_stage_name"] == "features" for row in feature_runs)
     assert publish_attempts["sheets"] == 1
     assert publish_attempts["telegram"] == 3
@@ -3188,7 +3194,8 @@ def test_fundamental_discovery_errors_do_not_abort_execution_or_publish(tmp_path
         stages={"fundamental_discovery": discovery, "execute": Successful("execute"), "publish": Successful("publish")})
     result = orchestrator.run_pipeline(stage_names=["fundamental_discovery", "execute", "publish"],
         run_date="2026-09-12", params={"preflight": False, "local_publish": True, "fundamental_discovery_mode": "shadow"})
-    assert result["status"] == "completed_with_opportunity_errors"
+    assert result["status"] == "completed"
+    assert result["research_status"] == "failed"
     assert calls == ["execute", "publish"]
     with orchestrator.registry._reader() as conn:
         row = conn.execute("SELECT status, error_class, error_message FROM pipeline_stage_run WHERE stage_name = ?", ["fundamental_discovery"]).fetchone()

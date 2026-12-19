@@ -111,6 +111,18 @@ Daily wrapper:
 PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.pipeline.daily_pipeline
 ```
 
+One-time quarantine reconcile (dry-run by default; pass `--apply` only after backup and review):
+
+```bash
+PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.ingest.reconcile_quarantine --db "$DATA_ROOT/ohlcv.duckdb"
+```
+
+Backup retention dry-run (never deletes; scopes only to `bse-bhavcopy-*`, `universe-refresh-*`, `symbol-onboarding-*`):
+
+```bash
+PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.ingest.backup_retention
+```
+
 Unified BSE-only new-symbol onboarding (preview, then apply):
 
 ```bash

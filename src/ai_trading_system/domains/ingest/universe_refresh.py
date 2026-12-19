@@ -22,6 +22,7 @@ import duckdb
 import pandas as pd
 import requests
 
+from ai_trading_system.domains.ingest.backup_retention import log_retention_dry_run
 from ai_trading_system.domains.ingest.bse_bhavcopy_backfill import _sha256
 from ai_trading_system.platform.db.paths import (
     get_domain_paths,
@@ -1060,6 +1061,8 @@ def run_refresh(
                 f"Universe refresh {report['status']}: {len(report['updated_symbols'])} companies onboarded",
                 status="failed" if report["status"] == "failed" else "ok",
             )
+            if report["status"] != "failed":
+                log_retention_dry_run(paths)
             return report
 
 

@@ -14,10 +14,16 @@ flags and score the session with the gate.
 
 ## One command (recommended)
 
-`scripts/run_daily_shadow.sh` runs the full production pipeline (rank →
-investigator → execute → publish) with the three shadow flags folded in, then
-scores the session — **report-only**. It returns the *pipeline's* exit code; a
-shadow day that does not count never fails the script.
+`scripts/run_daily_shadow.sh` runs the production pipeline with the three shadow
+flags folded in, in two parts under one run id, then scores the session —
+**report-only**. **Core** (ingest, technical features, rank, execute, publish)
+runs first and counts as done on its own; **research** (valuation features,
+weekly stage, pattern lane, investigator, fundamentals, opportunities,
+candidates, events, insight, narrative, daily review, perf tracker) runs
+afterwards only if core succeeded. It returns the *core* exit code; a research
+failure after a successful core does not change it (it is printed in the summary
+and recorded in the registry), and a shadow day that does not count never fails
+the script.
 
 ```bash
 scripts/run_daily_shadow.sh                 # today, real publish
@@ -34,11 +40,23 @@ RUN_DATE=2026-07-18 scripts/run_daily_shadow.sh --local-publish
   which path was taken (`pinned` · `auto-resume` · `new`).
 - Extra args pass straight through to the pipeline (e.g. `--local-publish`,
   `--data-domain`).
-- Holds a single-run lock (`$TMPDIR/run_daily_shadow.lock`) so two daily runs
-  cannot overlap.
+- Holds a single-run lock (`$TMPDIR/run_daily_shadow.lock`, owner PID inside) so
+  two daily runs cannot overlap. A lock whose recorded process is gone is
+  removed automatically; a lock without a PID file counts as stale only after 12
+  hours.
 - Writes the gate verdict to `reports/research/shadow_sessions/<date>/` and
-  prints a summary: run id · pipeline SUCCESS/FAILED · shadow session
-  COUNTED/NOT COUNTED · failed gate ids · report path.
+  prints a summary: run id · `Core:` SUCCESS/FAILED · `Research:`
+  SUCCESS/FAILED/SKIPPED (core failed) · shadow session COUNTED/NOT COUNTED ·
+  failed gate ids · report path. The verdict also carries `core_status` and
+  `research_status` from the registry. The wrapper no longer writes a blank
+  operator review form.
+- Retry research alone: re-run the wrapper for the same `RUN_DATE`; the run is
+  resumable while core is complete and research is not, so only the missing
+  research stages run. The sync supervisor does the same for a catch-up
+  (`STAGE_SET=research` with `RUN_ID`, set by the supervisor only; the wrapper
+  then exits with the research code and the pre-pipeline sync is skipped).
+- The AI advisor (`AI_ADVISOR_ENABLED=1`) receives the research exit code, or the
+  core code when core failed.
 
 The manual two-step form below is what the wrapper runs underneath.
 

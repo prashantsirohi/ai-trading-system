@@ -131,12 +131,16 @@ def test_publish_stage_loads_existing_insight_artifacts(tmp_path):
     confluence.write_text("symbol,event_materiality_score\nRELIANCE,95\n", encoding="utf-8")
     daily = narrative_dir / "daily_insight.json"
     daily.write_text(json.dumps({"run_id": "r1", "status": "passed"}), encoding="utf-8")
+    # Narrative overlays are only loaded when the registered validation passed (6fd7f03).
+    validation = narrative_dir / "validation_report.json"
+    validation.write_text(json.dumps({"status": "passed"}), encoding="utf-8")
     ctx.artifacts["insight"] = {
         "event_confluence": StageArtifact.from_file("event_confluence", confluence),
     }
     ctx.artifacts["narrative"] = {
         "telegram_summary": StageArtifact.from_file("telegram_summary", telegram),
         "daily_insight_json": StageArtifact.from_file("daily_insight_json", daily),
+        "validation_report": StageArtifact.from_file("validation_report", validation),
     }
     stage = PublishStage(operation=lambda ctx: {})
     datasets = {"dashboard_payload": {}}

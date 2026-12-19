@@ -241,6 +241,46 @@ def test_publish_run_log_appends_one_row_per_channel(monkeypatch, tmp_path: Path
     assert captured_rows[1]["error_message"] == "telegram offline"
 
 
+def test_publish_run_log_skips_when_local_publish_enabled(monkeypatch, tmp_path: Path) -> None:
+    registry = RegistryStore(tmp_path)
+    context = StageContext(
+        project_root=tmp_path,
+        db_path=tmp_path / "data" / "operational" / "ohlcv.duckdb",
+        run_id="pipeline-2026-04-10-local-run-log",
+        run_date="2026-04-10",
+        stage_name="publish",
+        attempt_number=1,
+        registry=registry,
+        params={"data_domain": "operational", "local_publish": True},
+    )
+    artifact = StageArtifact(
+        artifact_type="ranked_signals",
+        uri=str(tmp_path / "ranked_signals.csv"),
+        content_hash="rank-hash",
+        row_count=1,
+    )
+    called = False
+
+    def _fail_if_called(rows):
+        nonlocal called
+        called = True
+        return True
+
+    monkeypatch.setattr(
+        "ai_trading_system.domains.publish.channels.google_sheets.publish_run_log_sheet",
+        _fail_if_called,
+    )
+
+    failure = PublishStage()._publish_run_log(
+        context,
+        artifact,
+        [{"channel": "local_summary", "status": "delivered"}],
+    )
+
+    assert failure is None
+    assert called is False
+
+
 def test_publish_stage_registers_compact_operator_sheet_channels(tmp_path: Path) -> None:
     context = StageContext(
         project_root=tmp_path,
@@ -264,7 +304,8 @@ def test_publish_stage_registers_compact_operator_sheet_channels(tmp_path: Path)
 
     assert "google_sheets_portfolio" in handlers
     assert "google_sheets_dashboard" in handlers
-    assert "google_sheets_watchlist" not in handlers
+    assert "google_sheets_today" in handlers
+    assert "google_sheets_watchlist" in handlers  # 02_Watchlist_Current is a kept tab again
     assert "google_sheets_investigator" not in handlers
 
 

@@ -1,232 +1,105 @@
+"""Regime limits and shortlist/universe separation in the new ExecuteStage."""
+
 from __future__ import annotations
 
 import json
+import shutil
+from datetime import date, timedelta
 from pathlib import Path
 
+import duckdb
 import pandas as pd
 
 from ai_trading_system.pipeline.contracts import StageArtifact, StageContext
 from ai_trading_system.pipeline.stages.execute import ExecuteStage
+from ai_trading_system.platform.db.paths import ensure_domain_layout
+
+REPO = Path(__file__).resolve().parents[1]
+D1, D2 = date(2026, 6, 1), date(2026, 6, 2)
 
 
-def test_execute_uses_regime_profile(monkeypatch, tmp_path: Path) -> None:
-    ranked_path = tmp_path / "ranked_signals.csv"
-    pd.DataFrame(
-        [{"symbol_id": "AAA", "exchange": "NSE", "close": 100.0, "composite_score": 90.0}]
-    ).to_csv(ranked_path, index=False)
-
-    dashboard_path = tmp_path / "dashboard_payload.json"
-    dashboard_path.write_text(
-        json.dumps(
-            {
-                "summary": {"data_trust_status": "trusted"},
-                "market_regime": {"regime": "bull", "raw_regime": "bull"},
-                "regime_profile": {
-                    "name": "profile_C_cash_only",
-                    "regime": "bull",
-                    "max_exposure": 0.85,
-                    "max_positions": 10,
-                    "max_sector_exposure": 0.32,
-                    "max_single_stock_weight": 0.10,
-                    "atr_stop_mult": 2.6,
-                },
-            }
-        ),
-        encoding="utf-8",
+def _world(tmp_path: Path):
+    root = tmp_path / "proj"
+    (root / "config").mkdir(parents=True)
+    shutil.copy(
+        REPO / "config/strategies/regime/profile_C_cash_only.yaml",
+        root / "config/active_regime_profile.yaml",
     )
-
-    captured = {}
-
-    def fake_run(self, **kwargs):
-        captured.update(kwargs)
-        return {
-            "actions": [],
-            "executions": [],
-            "positions_before": [],
-            "positions_after": [],
-            "status": "completed",
-        }
-
-    monkeypatch.setattr("ai_trading_system.domains.execution.autotrader.AutoTrader.run", fake_run)
-    monkeypatch.setattr(
-        "ai_trading_system.analytics.regime_detector.RegimeDetector.get_market_regime",
-        lambda self: {"market_regime": "TREND"},
+    paths = ensure_domain_layout(project_root=root, data_domain="operational")
+    conn = duckdb.connect(str(paths.ohlcv_db_path))
+    conn.execute(
+        "CREATE TABLE _catalog (symbol_id VARCHAR, exchange VARCHAR, timestamp TIMESTAMP, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, validation_status VARCHAR, adjustment_factor DOUBLE)"
     )
+    conn.execute("CREATE TABLE _catalog_quarantine (symbol_id VARCHAR, exchange VARCHAR, trade_date DATE, status VARCHAR)")
+    conn.execute("CREATE TABLE universe_index_daily (universe_id VARCHAR, index_type VARCHAR, date DATE, level DOUBLE)")
+    conn.close()
+    return root, paths.ohlcv_db_path
 
-    context = StageContext(
-        project_root=tmp_path,
-        db_path=tmp_path / "data" / "ohlcv.duckdb",
-        run_id="pipeline-2026-05-13-execute",
-        run_date="2026-05-13",
-        stage_name="execute",
-        attempt_number=1,
-        params={
-            "data_domain": "operational",
-            "execution_capital": 1000000,
-            "execution_preview": True,
-            "execution_enabled": False,
-        },
-        artifacts={
-            "rank": {
-                "ranked_signals": StageArtifact("ranked_signals", str(ranked_path)),
-                "dashboard_payload": StageArtifact("dashboard_payload", str(dashboard_path)),
-            }
-        },
+
+def _add_bar(db_path: Path, sym: str, day: date, close: float) -> None:
+    conn = duckdb.connect(str(db_path))
+    conn.execute(
+        "INSERT INTO _catalog VALUES (?,'NSE',?,?,?,?,?,'trusted_primary',1.0)",
+        [sym, day, close, close + 1, close - 1, close],
     )
-
-    result = ExecuteStage().run(context)
-
-    assert captured["capital"] == 850000
-    assert captured["target_position_count"] == 10
-    assert captured["max_positions"] == 10
-    assert captured["max_sector_exposure"] == 0.32
-    assert captured["max_single_stock_weight"] == 0.10
-    assert captured["exit_atr_multiple"] == 2.6
-    assert captured["use_portfolio_constraints"] is True
-    assert captured["regime"] == "bull"
-    assert result.metadata["effective_execution_capital"] == 850000
+    conn.close()
 
 
-def test_execute_ignores_full_ranked_universe_artifact(monkeypatch, tmp_path: Path) -> None:
-    ranked_path = tmp_path / "ranked_signals.csv"
-    pd.DataFrame(
-        [{"symbol_id": "SHORT", "exchange": "NSE", "close": 100.0, "composite_score": 90.0}]
-    ).to_csv(ranked_path, index=False)
-    ranked_universe_path = tmp_path / "ranked_universe.csv"
-    pd.DataFrame(
-        [
-            {"symbol_id": "SHORT", "exchange": "NSE", "close": 100.0, "composite_score": 90.0},
-            {"symbol_id": "FULL1", "exchange": "NSE", "close": 90.0, "composite_score": 70.0},
-            {"symbol_id": "FULL2", "exchange": "NSE", "close": 80.0, "composite_score": 60.0},
-        ]
-    ).to_csv(ranked_universe_path, index=False)
-
-    dashboard_path = tmp_path / "dashboard_payload.json"
-    dashboard_path.write_text(
-        json.dumps(
-            {
-                "summary": {"data_trust_status": "trusted"},
-                "market_regime": {"regime": "neutral", "raw_regime": "neutral"},
-            }
-        ),
-        encoding="utf-8",
+def _run(root: Path, db_path: Path, tmp_path: Path, day: date, sig: list[dict], uni: list[dict], regime: str):
+    rdir = tmp_path / f"rank-{day}"
+    rdir.mkdir(exist_ok=True)
+    pd.DataFrame(sig).to_csv(rdir / "ranked_signals.csv", index=False)
+    pd.DataFrame(uni).to_csv(rdir / "ranked_universe.csv", index=False)
+    (rdir / "dashboard_payload.json").write_text(json.dumps({
+        "summary": {"data_trust_status": "trusted"},
+        "market_regime": {"regime": regime},
+        "regime_profile": {},
+    }))
+    ctx = StageContext(
+        project_root=root, db_path=db_path, run_id=f"r-{day}", run_date=day.isoformat(),
+        stage_name="execute", attempt_number=1, params={"data_domain": "operational"},
+        artifacts={"rank": {
+            "ranked_signals": StageArtifact.from_file("ranked_signals", rdir / "ranked_signals.csv"),
+            "ranked_universe": StageArtifact.from_file("ranked_universe", rdir / "ranked_universe.csv"),
+            "dashboard_payload": StageArtifact.from_file("dashboard_payload", rdir / "dashboard_payload.json"),
+        }},
     )
+    res = ExecuteStage().run(ctx)
+    return res, json.loads((ctx.output_dir() / "paper_book.json").read_text())
 
-    captured = {}
 
-    def fake_run(self, **kwargs):
-        captured.update(kwargs)
-        return {
-            "actions": [],
-            "executions": [],
-            "positions_before": [],
-            "positions_after": [],
-            "status": "completed",
-        }
+def _row(sym: str, rank: int, close: float = 100.0, sma200: float = 90.0) -> dict:
+    return {
+        "symbol_id": sym, "exchange": "NSE", "rank_position": rank, "eligible_rank": True,
+        "close": close, "composite_score": 90.0 - rank, "is_stage2_uptrend": True,
+        "sector_name": f"SEC{rank}", "atr_14": 4.0, "sma_200": sma200,
+    }
 
-    monkeypatch.setattr("ai_trading_system.domains.execution.autotrader.AutoTrader.run", fake_run)
-    monkeypatch.setattr(
-        "ai_trading_system.analytics.regime_detector.RegimeDetector.get_market_regime",
-        lambda self: {"market_regime": "TREND"},
+
+def test_execute_uses_ranked_universe_for_held_exits_not_entries(tmp_path: Path) -> None:
+    root, db = _world(tmp_path)
+    for d in (D1, D2, D2 + timedelta(days=1)):
+        for s in ("HELD", "FULL_ONLY"):
+            _add_bar(db, s, d, 100.0)
+    # D1: only HELD is in ranked_signals; FULL_ONLY is only in ranked_universe.
+    _, b1 = _run(root, db, tmp_path, D1, [_row("HELD", 1)], [_row("HELD", 1), _row("FULL_ONLY", 2)], "bull")
+    assert [o["symbol"] for o in b1["pending_orders"] if o["side"] == "BUY"] == ["HELD"]
+    # D2: HELD fills at open, falls out of shortlist, and closes below sma_200 in ranked_universe.
+    _, b2 = _run(
+        root, db, tmp_path, D2,
+        [_row("FULL_ONLY", 2)],
+        [_row("FULL_ONLY", 2), _row("HELD", 25, close=100.0, sma200=120.0)],
+        "bull",
     )
-
-    context = StageContext(
-        project_root=tmp_path,
-        db_path=tmp_path / "data" / "ohlcv.duckdb",
-        run_id="pipeline-2026-05-20-execute",
-        run_date="2026-05-20",
-        stage_name="execute",
-        attempt_number=1,
-        params={
-            "data_domain": "operational",
-            "execution_capital": 1000000,
-            "execution_preview": True,
-            "execution_enabled": False,
-        },
-        artifacts={
-            "rank": {
-                "ranked_signals": StageArtifact("ranked_signals", str(ranked_path)),
-                "ranked_universe": StageArtifact("ranked_universe", str(ranked_universe_path)),
-                "dashboard_payload": StageArtifact("dashboard_payload", str(dashboard_path)),
-            }
-        },
-    )
-
-    result = ExecuteStage().run(context)
-
-    assert captured["ranked_df"]["symbol_id"].tolist() == ["SHORT"]
-    assert result.metadata["ranked_rows_before_linkage"] == 1
+    assert [p["symbol"] for p in b2["positions"]] == ["HELD"]
+    assert b2["positions"][0]["pending_sell_reason"] == "close_below_200dma"
+    sell_syms = [o["symbol"] for o in b2["pending_orders"] if o["side"] == "SELL"]
+    assert sell_syms == ["HELD"]
 
 
-def test_execute_honors_risk_off_cash_only(monkeypatch, tmp_path: Path) -> None:
-    ranked_path = tmp_path / "ranked_signals.csv"
-    pd.DataFrame(
-        [{"symbol_id": "AAA", "exchange": "NSE", "close": 100.0, "composite_score": 90.0}]
-    ).to_csv(ranked_path, index=False)
-
-    dashboard_path = tmp_path / "dashboard_payload.json"
-    dashboard_path.write_text(
-        json.dumps(
-            {
-                "summary": {"data_trust_status": "trusted"},
-                "market_regime": {"regime": "risk_off", "raw_regime": "risk_off"},
-                "regime_profile": {
-                    "name": "profile_C_cash_only",
-                    "regime": "risk_off",
-                    "max_exposure": 0.0,
-                    "max_positions": 0,
-                    "max_sector_exposure": 0.20,
-                    "max_single_stock_weight": 0.07,
-                    "atr_stop_mult": 2.0,
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    captured = {}
-
-    def fake_run(self, **kwargs):
-        captured.update(kwargs)
-        return {
-            "actions": [],
-            "executions": [],
-            "positions_before": [],
-            "positions_after": [],
-            "status": "completed",
-        }
-
-    monkeypatch.setattr("ai_trading_system.domains.execution.autotrader.AutoTrader.run", fake_run)
-    monkeypatch.setattr(
-        "ai_trading_system.analytics.regime_detector.RegimeDetector.get_market_regime",
-        lambda self: {"market_regime": "MEAN_REVERSION"},
-    )
-
-    context = StageContext(
-        project_root=tmp_path,
-        db_path=tmp_path / "data" / "ohlcv.duckdb",
-        run_id="pipeline-2026-05-13-execute",
-        run_date="2026-05-13",
-        stage_name="execute",
-        attempt_number=1,
-        params={
-            "data_domain": "operational",
-            "execution_capital": 1000000,
-            "execution_preview": True,
-            "execution_enabled": False,
-        },
-        artifacts={
-            "rank": {
-                "ranked_signals": StageArtifact("ranked_signals", str(ranked_path)),
-                "dashboard_payload": StageArtifact("dashboard_payload", str(dashboard_path)),
-            }
-        },
-    )
-
-    result = ExecuteStage().run(context)
-
-    assert captured["capital"] == 0
-    assert captured["max_positions"] == 0
-    assert captured["target_position_count"] == 0
-    assert captured["regime"] == "risk_off"
-    assert result.metadata["effective_execution_capital"] == 0
+def test_execute_honors_risk_off_zero_positions(tmp_path: Path) -> None:
+    root, db = _world(tmp_path)
+    _add_bar(db, "AAA", D1, 100.0)
+    _, b1 = _run(root, db, tmp_path, D1, [_row("AAA", 1)], [_row("AAA", 1)], "risk_off")
+    assert b1["pending_orders"] == []
+    assert b1["positions"] == []

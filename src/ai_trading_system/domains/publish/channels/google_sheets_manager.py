@@ -1,7 +1,6 @@
 import os
 import logging
 import math
-import re
 import random
 import threading
 import time
@@ -32,7 +31,6 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-_DATE_SHEET_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _RETRYABLE_STATUS_CODES = {429, 500, 503}
 _RETRYABLE_ERROR_PATTERNS = (
     "resource_exhausted",
@@ -447,38 +445,46 @@ class GoogleSheetsManager:
 
         return [ws.title for ws in self._execute_with_backoff(lambda: self.spreadsheet.worksheets())]
 
-    def delete_worksheets(self, titles: List[str]) -> Dict[str, Any]:
-        """Delete worksheets by title, returning a non-throwing summary."""
-        if not self.spreadsheet:
-            self.open_spreadsheet()
-        if not self.spreadsheet:
-            return {"deleted": [], "failed": list(titles), "error": self.last_error or "spreadsheet unavailable"}
+    def hide_worksheets(self, titles: List[str]) -> Dict[str, Any]:
+        """Hide worksheets by title. Never deletes and never raises.
 
-        requested = {title.lower() for title in titles}
-        deleted: List[str] = []
-        failed: List[str] = []
-        for worksheet in list(self._execute_with_backoff(lambda: self.spreadsheet.worksheets())):
-            if worksheet.title.lower() not in requested:
+        Missing tabs are reported, already-hidden tabs are left alone, and the
+        last visible tab is never hidden.
+        """
+        result: Dict[str, Any] = {"hidden": [], "missing": [], "failed": [], "kept_visible": []}
+        try:
+            if not self.spreadsheet:
+                self.open_spreadsheet()
+            if not self.spreadsheet:
+                return {**result, "error": self.last_error or "spreadsheet unavailable"}
+            worksheets = list(self._execute_with_backoff(lambda: self.spreadsheet.worksheets()))
+        except Exception as e:
+            self._set_error(f"Failed listing worksheets to hide: {e}")
+            return {**result, "error": self.last_error}
+
+        wanted = {title.lower() for title in titles}
+        result["missing"] = sorted(wanted - {ws.title.lower() for ws in worksheets})
+        visible = [ws for ws in worksheets if not ws.isSheetHidden]
+        for worksheet in visible[:]:
+            if worksheet.title.lower() not in wanted:
+                continue
+            if len(visible) <= 1:
+                result["kept_visible"].append(worksheet.title)
                 continue
             try:
-                self._execute_with_backoff(lambda worksheet=worksheet: self.spreadsheet.del_worksheet(worksheet), is_write=True)
-                deleted.append(worksheet.title)
+                self.batch_update({"requests": [{
+                    "updateSheetProperties": {
+                        "properties": {"sheetId": int(worksheet.id), "hidden": True},
+                        "fields": "hidden",
+                    }
+                }]})
+                visible.remove(worksheet)
+                result["hidden"].append(worksheet.title)
             except Exception as e:
-                failed.append(worksheet.title)
-                self._set_error(f"Failed deleting worksheet '{worksheet.title}': {e}")
+                result["failed"].append(worksheet.title)
+                self._set_error(f"Failed hiding worksheet '{worksheet.title}': {e}")
                 logger.warning(self.last_error)
-        return {"deleted": deleted, "failed": failed}
-
-    def prune_date_named_worksheets(self, *, keep: int = 0) -> Dict[str, Any]:
-        """Delete date-named report tabs, keeping the newest ``keep`` by title."""
-        if not self.spreadsheet:
-            self.open_spreadsheet()
-        if not self.spreadsheet:
-            return {"deleted": [], "failed": [], "error": self.last_error or "spreadsheet unavailable"}
-        worksheets = self._execute_with_backoff(lambda: self.spreadsheet.worksheets())
-        date_tabs = sorted([ws.title for ws in worksheets if _DATE_SHEET_RE.fullmatch(ws.title)], reverse=True)
-        to_delete = date_tabs[max(0, keep):]
-        return self.delete_worksheets(to_delete)
+        return result
 
     def reorder_worksheets(self, ordered_titles: List[str]) -> bool:
         """Best-effort reorder of known worksheets into the operator tab order."""
@@ -692,7 +698,12 @@ class GoogleSheetsManager:
                 }
             }
         ]
-        self.batch_update({"requests": requests})
+        try:
+            self.batch_update({"requests": requests})
+        except Exception as e:
+            self._set_error(f"Failed to set hidden={hidden} on '{sheet_name}': {e}")
+            logger.warning(self.last_error)
+            return False
         return True
 
 

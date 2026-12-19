@@ -247,8 +247,22 @@ class OpportunityStage:
             "opportunity_integrity_receipt": "opportunity_integrity_receipt.csv",
             "opportunity_registry_freshness": "opportunity_registry_freshness.csv",
         }
+        # The convergence observations/anchors/horizons CSVs would otherwise carry the
+        # whole history (~300 MB a run); export only the current session. The registry
+        # keeps the history, and nothing reads these CSVs for it.
+        session = str(result.summary.get("observed_session") or context.run_date)[:10]
+        current_observations = [
+            dict(row)
+            for row in result.artifact_rows.get("opportunity_convergence_observations", ())
+            if str(row.get("session_date"))[:10] == session
+        ]
+        current_ids = {row.get("observation_id") for row in current_observations}
         for artifact_type, filename in filenames.items():
             rows = [dict(row) for row in result.artifact_rows.get(artifact_type, ())]
+            if artifact_type == "opportunity_convergence_observations":
+                rows = current_observations
+            elif artifact_type in {"opportunity_convergence_anchors", "opportunity_convergence_horizons"}:
+                rows = [row for row in rows if row.get("observation_id") in current_ids]
             path = output_dir / filename
             _write_csv(path, rows)
             artifacts.append(

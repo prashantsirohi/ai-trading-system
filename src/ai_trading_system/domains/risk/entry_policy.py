@@ -23,6 +23,11 @@ def evaluate_entry(
 ) -> EntryDecision:
     reasons: list[str] = []
 
+    if candidate.rank < 1:
+        reasons.append("missing_rank")
+    elif config.entry.max_entry_rank is not None and candidate.rank > config.entry.max_entry_rank:
+        reasons.append("rank_above_max_entry_rank")
+
     if config.entry.require_stage_2 and not candidate.is_stage_2:
         reasons.append("not_stage_2")
 

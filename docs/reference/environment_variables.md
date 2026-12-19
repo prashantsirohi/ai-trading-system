@@ -55,7 +55,6 @@ defaults are used.
 | `GOOGLE_SHEETS_MAX_BACKOFF_SECONDS` | optional | same, `:150` | 64.0 | Clamped to ≥ 1.0. |
 | `GOOGLE_SHEETS_WRITE_INTERVAL_SECONDS` | optional | same, `:151` | 1.2 | Clamped to ≥ 0.0. Quota pacing between writes. |
 | `ALERT_TELEGRAM_MIN_SEVERITY` | optional | `pipeline/alerts.py` | — | e.g. `warning` |
-| `RISK_PROFILE` | optional | execute stage | — | profile name |
 | `LLM_BRAIN_CONFIG` | optional | `events/event_llm_router.py` | `config/llm_brain.yaml` | override path |
 | `OPENROUTER_KEY` / `OPENROUTER_API_KEY` | LLM features | `event_llm_router.py`, `domains/research_screener/jcurve/cli.py` | — | secret; required only for J-curve `evaluate`, never for import/report |
 | `DATA_DOMAIN` | optional | `platform/db/paths.py` | `operational` | `operational` or `research` |

@@ -80,7 +80,11 @@ FEATURE_SUBSTAGE_LABELS = {
     "features_phase1": "phase1 derived features",
     "features_snapshot": "feature snapshot and DQ",
 }
-PIPELINE_ORDER = ["ingest", *FEATURE_SUBSTAGES, "rank", "weekly_stage", "pattern_lane_scan", "scan_router", "investigator", "fundamentals", "fundamental_discovery", "opportunities", "candidates", "candidate_tracker", "events", "execute", "insight", "narrative", "daily_review", "publish", "perf_tracker"]
+# Core (prices, features, rank, paper execution, publish) finishes first and counts
+# as done on its own; research runs afterwards in the same run id and can be retried alone.
+CORE_STAGES = ["ingest", "features_technical", "features_sector_rs", "features_phase1", "features_snapshot", "rank", "execute", "publish"]
+RESEARCH_STAGES = ["features_valuation", "features_stock_valuation_bands", "features_sector_earnings", "weekly_stage", "pattern_lane_scan", "scan_router", "investigator", "fundamentals", "fundamental_discovery", "opportunities", "candidates", "candidate_tracker", "events", "insight", "narrative", "daily_review", "perf_tracker"]
+PIPELINE_ORDER = [*CORE_STAGES, *RESEARCH_STAGES]
 # Stages dropped from the default order unless explicitly enabled (e.g. by a flag
 # or by a detected input). They remain valid when named in an explicit stage list.
 OPTIONAL_STAGES = frozenset({"fundamentals", "fundamental_discovery", "weekly_stage", "pattern_lane_scan", "scan_router", "opportunities", "daily_review"})
@@ -728,7 +732,13 @@ class PipelineOrchestrator:
         run_date: Optional[str] = None,
         trigger: str = "manual",
         params: Optional[Dict] = None,
+        stage_set: str = "all",
+        partial_run: bool = False,
     ) -> Dict:
+        """Run the requested stages; ``stage_set`` runs only core or research stages.
+
+        ``partial_run`` marks an explicit stage list, which never expects research.
+        """
         params = params or {}
         stage_names = self._normalize_stage_names(
             stage_names,
@@ -741,6 +751,13 @@ class PipelineOrchestrator:
             fundamental_discovery_mode=str(params.get("fundamental_discovery_mode", "off")),
             daily_review_mode=str(params.get("daily_review_mode", "off")),
         )
+        expected_core_stages = [stage for stage in stage_names if stage in CORE_STAGES]
+        expected_research_stages = (
+            [] if partial_run else [stage for stage in stage_names if stage in RESEARCH_STAGES]
+        )
+        if stage_set != "all":
+            wanted = CORE_STAGES if stage_set == "core" else RESEARCH_STAGES
+            stage_names = [stage for stage in stage_names if stage in wanted]
         data_domain = params.get("data_domain", "operational")
         run_date = run_date or date.today().isoformat()
         resumed_run_id = None
@@ -771,6 +788,8 @@ class PipelineOrchestrator:
         new_run = not self.registry.run_exists(run_id)
 
         if new_run:
+            if stage_set == "research":
+                raise ValueError("Cannot run research on a new run: core has not run")
             self.registry.create_run(
                 run_id=run_id,
                 pipeline_name="daily_pipeline",
@@ -778,17 +797,29 @@ class PipelineOrchestrator:
                 trigger=trigger,
                 metadata={
                     "requested_stages": list(stage_names),
+                    "expected_core_stages": expected_core_stages,
+                    "expected_research_stages": expected_research_stages,
                     "params": params,
                     "orchestrator_pid": os.getpid(),
                 },
             )
+            run_status = "running"
         else:
             run_record = self.registry.get_run(run_id)
             run_metadata = run_record.get("metadata", {}) if run_record else {}
+            # A run whose core already finished keeps its status while only the
+            # remaining (research) stages run; a resume never narrows the expected sets.
+            core_done = self.registry.session_stage_status(run_id)["core"] == "completed"
+            if stage_set == "research" and not core_done:
+                raise ValueError(f"Cannot run research for {run_id}: core is not complete")
+            run_status = str(run_record["status"]) if core_done and not params.get("force_rerun") else "running"
+            if "expected_research_stages" not in run_metadata:
+                run_metadata["expected_core_stages"] = expected_core_stages
+                run_metadata["expected_research_stages"] = expected_research_stages
             run_metadata["orchestrator_pid"] = os.getpid()
             run_metadata["requested_stages"] = list(stage_names)
             run_metadata["params"] = params
-            self.registry.update_run(run_id, status="running", metadata=run_metadata)
+            self.registry.update_run(run_id, status=run_status, metadata=run_metadata)
             self.registry.append_run_metadata_event(
                 run_id,
                 {
@@ -814,7 +845,7 @@ class PipelineOrchestrator:
                 preflight = self.preflight_checker.run(stage_names, params)
                 run_metadata = self.registry.get_run(run_id).get("metadata", {})
                 run_metadata["preflight"] = preflight
-                self.registry.update_run(run_id, status="running", metadata=run_metadata)
+                self.registry.update_run(run_id, status=run_status, metadata=run_metadata)
                 if preflight["status"] != "passed":
                     message = f"Preflight failed: {preflight['blocking_failures']}"
                     self.alert_manager.emit(
@@ -833,11 +864,20 @@ class PipelineOrchestrator:
                     )
                     raise RuntimeError(message)
 
-            final_status = "completed"
-            opportunity_stage_failed = False
+            final_status = run_status
+            core_finalized = run_status != "running"
+            research_failure: dict[str, str] | None = None
+            research_ran = False
             planned_stage_skips: dict[str, dict[str, object]] = {}
 
-            for stage_name in stage_names:
+            for index, stage_name in enumerate(stage_names):
+                if (
+                    stage_name in RESEARCH_STAGES
+                    and not core_finalized
+                    and not any(name in CORE_STAGES for name in stage_names[index:])
+                ):
+                    final_status = self._finalize_core(run_id)
+                    core_finalized = True
                 stage_runs = self.registry.get_stage_runs(run_id)
                 latest_attempt = None
                 for run in reversed(stage_runs):
@@ -884,7 +924,8 @@ class PipelineOrchestrator:
                     params=params,
                     artifacts=artifacts,
                 )
-                self.registry.update_run(run_id, status="running", current_stage=stage_name)
+                self.registry.update_run(run_id, status=final_status, current_stage=stage_name)
+                research_ran = research_ran or stage_name in RESEARCH_STAGES
                 attempt_number = self.registry.next_stage_attempt(run_id, stage_name)
                 parent_stage = "features" if stage_name in FEATURE_SUBSTAGES else None
                 stage_run_id = self.registry.start_stage(
@@ -994,7 +1035,7 @@ class PipelineOrchestrator:
                                     skip_metadata["previous_ingest_summary_uri"] = skip_plan["previous_ingest_summary_uri"]
                                 run_metadata = self.registry.get_run(run_id).get("metadata", {})
                                 run_metadata["downstream_stage_skip"] = skip_metadata
-                                self.registry.update_run(run_id, status="running", metadata=run_metadata)
+                                self.registry.update_run(run_id, status=final_status, metadata=run_metadata)
                                 for downstream_stage in skip_plan["stages"]:
                                     planned_stage_skips[downstream_stage] = {
                                         "source_stage": "ingest",
@@ -1045,6 +1086,7 @@ class PipelineOrchestrator:
                             self.progress_renderer.emit_stage(stage_name=stage_name, status="done")
                     except PublishStageError as exc:
                         final_status = "completed_with_publish_errors"
+                        core_finalized = True
                         self.alert_manager.emit(
                             run_id=run_id,
                             alert_type="publish_degraded",
@@ -1074,7 +1116,7 @@ class PipelineOrchestrator:
                             )
                         break
                     except (OpportunityStageError, ScanRouterStageError, PatternLaneScanStageError, FundamentalDiscoveryStageError, DailyReviewStageError) as exc:
-                        opportunity_stage_failed = True
+                        research_failure = research_failure or {"stage": stage_name, "error": str(exc)}
                         self.alert_manager.emit(
                             run_id=run_id,
                             alert_type="opportunity_shadow_degraded",
@@ -1099,7 +1141,9 @@ class PipelineOrchestrator:
                             )
                         continue
                     except Exception as exc:
-                        final_status = "failed"
+                        in_research = stage_name in RESEARCH_STAGES
+                        if not in_research:
+                            final_status = "failed"
                         is_dq_exc = exc.__class__.__name__ in (
                             "DataQualityCriticalError", "DataQualityRepairableError",
                         )
@@ -1118,14 +1162,20 @@ class PipelineOrchestrator:
                             error_class=exc.__class__.__name__,
                             error_message=str(exc),
                         )
-                        self.registry.update_run(
-                            run_id,
-                            status=final_status,
-                            current_stage=stage_name,
-                            error_class=exc.__class__.__name__,
-                            error_message=str(exc),
-                            finished=True,
-                        )
+                        if in_research:
+                            # Research failures never change the run status.
+                            self._record_research_status(
+                                run_id, {"stage": stage_name, "error": str(exc)}
+                            )
+                        else:
+                            self.registry.update_run(
+                                run_id,
+                                status=final_status,
+                                current_stage=stage_name,
+                                error_class=exc.__class__.__name__,
+                                error_message=str(exc),
+                                finished=True,
+                            )
                         if self.progress_renderer is not None:
                             self.progress_renderer.emit_stage(
                                 stage_name=stage_name,
@@ -1157,36 +1207,58 @@ class PipelineOrchestrator:
                     finished=True,
                 )
 
-            if final_status == "completed":
-                # If any DQ rule was relaxed this run, surface it in the run status
-                # so dashboards/alerts distinguish a clean run from a degraded one.
-                if self._run_had_dq_relaxations(run_id):
-                    final_status = "completed_with_dq_relaxations"
-                    self.alert_manager.emit(
-                        run_id=run_id,
-                        alert_type="dq_relaxed",
-                        severity="high",
-                        stage_name="ingest",
-                        message="One or more critical DQ rules were relaxed (dq_mode=relaxed). "
-                                "See dq_result.relaxed_from for details.",
-                    )
-                if opportunity_stage_failed:
-                    final_status = "completed_with_opportunity_errors"
-                self.registry.update_run(
-                    run_id,
-                    status=final_status,
-                    current_stage=stage_names[-1],
-                    error_class="",
-                    error_message="",
-                    finished=True,
-                )
+            if final_status == "running":
+                final_status = self._finalize_core(run_id)
+            research_status = None
+            if research_ran:
+                research_status = self._record_research_status(run_id, research_failure)
 
         return {
             "run_id": run_id,
             "status": final_status,
+            "research_status": research_status,
             "stages": self.registry.get_stage_runs(run_id),
             "run": self.registry.get_run(run_id),
         }
+
+    def _finalize_core(self, run_id: str) -> str:
+        """Mark the run completed once core is done, before any research stage starts."""
+        status = "completed"
+        # If any DQ rule was relaxed this run, surface it in the run status
+        # so dashboards/alerts distinguish a clean run from a degraded one.
+        if self._run_had_dq_relaxations(run_id):
+            status = "completed_with_dq_relaxations"
+            self.alert_manager.emit(
+                run_id=run_id,
+                alert_type="dq_relaxed",
+                severity="high",
+                stage_name="ingest",
+                message="One or more critical DQ rules were relaxed (dq_mode=relaxed). "
+                        "See dq_result.relaxed_from for details.",
+            )
+        self.registry.update_run(
+            run_id,
+            status=status,
+            error_class="",
+            error_message="",
+            finished=True,
+        )
+        return status
+
+    def _record_research_status(self, run_id: str, failure: dict[str, str] | None) -> str:
+        """Store the research outcome in run metadata; the run status is untouched."""
+        run = self.registry.get_run(run_id)
+        outcome = self.registry.session_stage_status(run_id)["research"]
+        if failure:
+            outcome = "failed"
+        metadata = run.get("metadata") or {}
+        metadata["research_status"] = {
+            "status": outcome,
+            **(failure or {}),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self.registry.update_run(run_id, status=run["status"], metadata=metadata)
+        return outcome
 
     def _normalize_stage_names(
         self,
@@ -1636,6 +1708,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Deprecated. Smoke mode is disabled because synthetic data is not allowed.",
     )
     parser.add_argument("--symbol-limit", type=int, default=None, help="Limit live symbol universe for canary runs")
+    parser.add_argument(
+        "--stage-set",
+        choices=["core", "research", "all"],
+        default="all",
+        help="Run only the core stages, only the research stages (same run id), or all (default).",
+    )
     parser.add_argument("--canary", action="store_true", help="Run a smaller live canary flow")
     parser.add_argument(
         "--skip-preflight",
@@ -1745,63 +1823,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Feature computation engine. auto chooses DuckDB batch when supported.",
     )
     parser.add_argument(
-        "--strategy-mode",
-        choices=["technical", "ml", "hybrid_confirm", "hybrid_overlay"],
-        default="technical",
-        help="Auto-trading policy used by the optional execute stage.",
-    )
-    parser.add_argument(
-        "--execution-top-n",
-        type=int,
-        default=5,
-        help="Target number of positions maintained by the execute stage.",
-    )
-    parser.add_argument(
-        "--execution-ml-horizon",
-        type=int,
-        default=5,
-        help="ML horizon used for confirm/overlay execution modes.",
-    )
-    parser.add_argument(
-        "--execution-ml-confirm-threshold",
-        type=float,
-        default=0.55,
-        help="Minimum ML probability required for hybrid/ml entry and hold decisions.",
-    )
-    parser.add_argument(
-        "--execution-capital",
-        type=float,
-        default=1_000_000,
-        help="Capital base used for risk sizing in the execute stage.",
-    )
-    parser.add_argument(
-        "--execution-fixed-quantity",
-        type=int,
-        default=None,
-        help="Optional fixed buy quantity for paper execution when risk sizing inputs are unavailable.",
-    )
-    parser.add_argument(
-        "--execution-regime",
-        default="TREND",
-        help="Market regime label passed into the execute-stage risk engine.",
-    )
-    parser.add_argument(
-        "--execution-regime-multiplier",
-        type=float,
-        default=1.0,
-        help="Risk multiplier applied by the execute stage.",
-    )
-    parser.add_argument(
         "--market-stage-override",
         default=None,
         choices=["S1", "S2", "S3", "S4", "MIXED"],
         help="Force market stage instead of auto-detecting from breadth snapshot.",
-    )
-    parser.add_argument(
-        "--paper-slippage-bps",
-        type=float,
-        default=5.0,
-        help="Paper-trading slippage in basis points for simulated fills.",
     )
     parser.add_argument(
         "--breakout-engine",
@@ -1853,24 +1878,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--disable-breakout-symbol-trend-gate",
         action="store_true",
         help="Disable symbol-level trend tier gate for breakout states.",
-    )
-    parser.add_argument(
-        "--execution-breakout-linkage",
-        choices=["off", "soft_gate"],
-        default="off",
-        help="Execution linkage mode for breakout signals.",
-    )
-    parser.add_argument(
-        "--execution-require-stage2",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Optional execution-stage Stage 2 gate override. Defaults to auto-on for rank_mode=stage2_breakout.",
-    )
-    parser.add_argument(
-        "--execution-stage2-min-score",
-        type=float,
-        default=70.0,
-        help="Minimum stage2_score required when execution Stage 2 gate is active.",
     )
     parser.add_argument(
         "--terminal-mode",
@@ -2011,28 +2018,21 @@ def main() -> None:
         stage_names = ["ingest", "features", "rank"]
     else:
         stage_names = [stage.strip() for stage in args.stages.split(",") if stage.strip()]
-        if not args.enable_candidate_tracker and args.stages == DEFAULT_CLI_STAGES:
-            stage_names = [stage for stage in stage_names if stage != "candidate_tracker"]
-        if args.opportunity_scan_routing_mode in {"compare", "shadow"} and args.stages == DEFAULT_CLI_STAGES:
-            rank_index = stage_names.index("rank")
-            stage_names[rank_index + 1:rank_index + 1] = ["weekly_stage", "scan_router"]
-        if args.pattern_lane_scan_mode == "shadow" and args.stages == DEFAULT_CLI_STAGES:
-            if "weekly_stage" not in stage_names:
-                rank_index = stage_names.index("rank")
-                stage_names.insert(rank_index + 1, "weekly_stage")
-            weekly_index = stage_names.index("weekly_stage")
-            if "pattern_lane_scan" not in stage_names:
-                stage_names.insert(weekly_index + 1, "pattern_lane_scan")
-        if args.fundamental_discovery_mode in {"compare", "shadow"} and args.stages == DEFAULT_CLI_STAGES:
-            if "fundamentals" not in stage_names:
-                stage_names.insert(stage_names.index("investigator") + 1, "fundamentals")
-            fundamentals_index = stage_names.index("fundamentals")
-            stage_names.insert(fundamentals_index + 1, "fundamental_discovery")
-        if args.opportunity_registry_mode == "shadow" and args.stages == DEFAULT_CLI_STAGES:
-            anchor = "fundamental_discovery" if "fundamental_discovery" in stage_names else "fundamentals"
-            stage_names.insert(stage_names.index(anchor) + 1, "opportunities")
-        if args.daily_review_mode == "shadow" and args.stages == DEFAULT_CLI_STAGES:
-            stage_names.insert(stage_names.index("publish"), "daily_review")
+        if args.stages == DEFAULT_CLI_STAGES:
+            wanted = {name for stage in stage_names for name in (FEATURE_SUBSTAGES if stage == "features" else [stage])}
+            if not args.enable_candidate_tracker:
+                wanted.discard("candidate_tracker")
+            if args.opportunity_scan_routing_mode in {"compare", "shadow"}:
+                wanted |= {"weekly_stage", "scan_router"}
+            if args.pattern_lane_scan_mode == "shadow":
+                wanted |= {"weekly_stage", "pattern_lane_scan"}
+            if args.fundamental_discovery_mode in {"compare", "shadow"}:
+                wanted |= {"fundamentals", "fundamental_discovery"}
+            if args.opportunity_registry_mode == "shadow":
+                wanted.add("opportunities")
+            if args.daily_review_mode == "shadow":
+                wanted.add("daily_review")
+            stage_names = [stage for stage in PIPELINE_ORDER if stage in wanted]
     run_id = args.run_id
     if run_id is None and stage_names == ["publish"]:
         resolved_run_id = _resolve_latest_publishable_run_id(project_root, limit=50)
@@ -2115,16 +2115,7 @@ def main() -> None:
         "full_rebuild": args.full_rebuild,
         "feature_tail_bars": args.feature_tail_bars,
         "feature_compute_engine": args.feature_compute_engine or "auto",
-        "strategy_mode": args.strategy_mode,
-        "execution_top_n": args.execution_top_n,
-        "execution_ml_horizon": args.execution_ml_horizon,
-        "execution_ml_confirm_threshold": args.execution_ml_confirm_threshold,
-        "execution_capital": args.execution_capital,
-        "execution_fixed_quantity": args.execution_fixed_quantity,
-        "execution_regime": args.execution_regime,
-        "execution_regime_multiplier": args.execution_regime_multiplier,
         "market_stage_override": args.market_stage_override,
-        "paper_slippage_bps": args.paper_slippage_bps,
         "breakout_engine": args.breakout_engine,
         "breakout_include_legacy_families": not args.disable_breakout_legacy_families,
         "breakout_market_bias_allowlist": args.breakout_market_bias_allowlist,
@@ -2134,9 +2125,6 @@ def main() -> None:
         "breakout_qualified_min_score": args.breakout_qualified_min_score,
         "breakout_symbol_near_high_max_pct": args.breakout_symbol_near_high_max_pct,
         "breakout_symbol_trend_gate_enabled": not args.disable_breakout_symbol_trend_gate,
-        "execution_breakout_linkage": args.execution_breakout_linkage,
-        "execution_require_stage2": args.execution_require_stage2,
-        "execution_stage2_min_score": args.execution_stage2_min_score,
         "pattern_scan_enabled": args.pattern_scan_enabled,
         "pattern_scan_mode": args.pattern_scan_mode,
         "pattern_max_symbols": args.pattern_max_symbols,
@@ -2157,12 +2145,15 @@ def main() -> None:
         "dq_mode": "strict" if args.dq_strict else "relaxed",
         "dq_stale_quarantine_days": int(args.dq_stale_quarantine_days),
     }
+    partial_run = args.stages != DEFAULT_CLI_STAGES or bool(args.canary)
     try:
         result = orchestrator.run_pipeline(
             run_id=run_id,
             stage_names=stage_names,
             run_date=run_date,
             params=params,
+            stage_set=args.stage_set,
+            partial_run=partial_run,
         )
     except (DataQualityCriticalError, DataQualityRepairableError) as exc:
         can_auto_repair = (
@@ -2205,6 +2196,8 @@ def main() -> None:
             stage_names=stage_names,
             run_date=run_date,
             params=params,
+            stage_set=args.stage_set,
+            partial_run=partial_run,
         )
     except (DataQualityCriticalError, DataQualityRepairableError) as exc:
         logger.error("Pipeline blocked by data-quality gate after retry handling.")
@@ -2232,6 +2225,9 @@ def main() -> None:
         status=result["status"],
         stages=result["stages"],
     )
+    if result.get("research_status") == "failed":
+        logger.error("Research stages failed for run_id=%s; core status=%s", result["run_id"], result["status"])
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,29 @@ def _make_repo(tmp_path: Path) -> tuple[Path, Path]:
     return repo, data_root
 
 
+def _seed_run(
+    repo: Path, data_root: Path, run_id: str, *, core: str, research: str | None,
+    status: str = "completed", session: str = "2026-11-27",
+) -> None:
+    """Register a run whose core/research stage records have the given latest status."""
+    from ai_trading_system.pipeline.registry import RegistryStore
+
+    registry = RegistryStore(repo, db_path=data_root / "control_plane.duckdb")
+    registry.create_run(
+        run_id, "daily_pipeline", session, status=status,
+        metadata={
+            "expected_core_stages": ["execute", "publish"],
+            "expected_research_stages": ["insight"],
+            "params": {},
+        },
+    )
+    for names, state in ((["execute", "publish"], core), (["insight"], research)):
+        for name in names if state else []:
+            stage_run = registry.start_stage(run_id, name, 1)
+            if state != "running":
+                registry.finish_stage(stage_run, status=state)
+
+
 def _create_master_db(path: Path) -> None:
     with sqlite3.connect(path) as conn:
         conn.execute(
@@ -494,9 +517,7 @@ def test_evaluate_catchup_decision_and_outcome_tracking(monkeypatch, tmp_path: P
     assert d3["should_run"] is True
 
     # 4) Completed in control_plane.duckdb -> already_completed
-    with duckdb.connect(str(data_root / "control_plane.duckdb")) as conn:
-        conn.execute("CREATE TABLE pipeline_run (run_id VARCHAR, run_date DATE, status VARCHAR)")
-        conn.execute("INSERT INTO pipeline_run VALUES ('shadow-1', DATE '2026-11-27', 'completed')")
+    _seed_run(repo, data_root, "shadow-1", core="completed", research="completed")
 
     d4 = sync_supervisor.evaluate_catchup_decision(project_root=repo, now=friday_evening)
     assert d4["should_run"] is False
@@ -585,3 +606,120 @@ def test_supervisor_lock_blocks_overlapping_sync_only_and_skips_catchup(monkeypa
             assert rc_catchup == 0
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def test_catchup_decision_covers_full_research_and_complete_with_separate_attempts(monkeypatch, tmp_path: Path) -> None:
+    repo, data_root = _make_repo(tmp_path)
+    monkeypatch.setenv("DATA_ROOT", str(data_root))
+    _create_master_db(data_root / "masterdata.db")
+    evening = datetime(2026, 11, 27, 20, 0, tzinfo=sync_supervisor.IST)
+    state_path = data_root / "stage_store" / "sync_supervisor" / "catchup_state.json"
+
+    def decide(minutes: int = 0) -> dict:
+        return sync_supervisor.evaluate_catchup_decision(
+            project_root=repo, now=evening + timedelta(minutes=minutes),
+            retry_cooldown_minutes=60.0, max_attempts_per_session=2,
+        )
+
+    # Core incomplete (failed publish) -> run everything.
+    _seed_run(repo, data_root, "run-1", core="failed", research=None, status="completed_with_publish_errors")
+    full = decide()
+    assert (full["should_run"], full["mode"], full["run_id"]) == (True, "full", None)
+
+    # Two core failures exhaust the core attempts.
+    for _ in range(2):
+        sync_supervisor.record_catchup_outcome(state_path, session="2026-11-27", succeeded=False, exit_code=1, now=evening)
+    assert decide(90)["reason"] == "max_attempts_reached"
+
+    # Core complete, research never started -> research only for that run id; the
+    # exhausted core attempts do not block it.
+    _seed_run(repo, data_root, "run-2", core="completed", research=None)
+    research = decide(90)
+    assert (research["should_run"], research["mode"], research["run_id"]) == (True, "research", "run-2")
+
+    # Research failures use their own count and cooldown.
+    sync_supervisor.record_catchup_outcome(
+        state_path, session="2026-11-27", succeeded=False, exit_code=1, now=evening, phase="research"
+    )
+    state = json.loads(state_path.read_text())
+    assert state["research_failed_attempts"]["2026-11-27"]["attempts"] == 1
+    assert "2026-11-27" not in state["failed_attempts"]  # core finished; only research outstanding
+    assert decide(30)["reason"] == "retry_cooldown"
+    assert decide(30)["mode"] == "research"
+    assert decide(90)["should_run"] is True
+    sync_supervisor.record_catchup_outcome(
+        state_path, session="2026-11-27", succeeded=False, exit_code=1, now=evening + timedelta(minutes=90), phase="research"
+    )
+    assert decide(200)["reason"] == "max_attempts_reached"
+
+    # Core and research both complete -> skip.
+    _seed_run(repo, data_root, "run-3", core="completed", research="completed", status="completed_with_dq_relaxations")
+    done = decide(200)
+    assert (done["should_run"], done["reason"]) == (False, "already_completed")
+
+
+def test_catchup_state_file_from_before_the_split_still_loads(monkeypatch, tmp_path: Path) -> None:
+    repo, data_root = _make_repo(tmp_path)
+    monkeypatch.setenv("DATA_ROOT", str(data_root))
+    _create_master_db(data_root / "masterdata.db")
+    state_path = data_root / "stage_store" / "sync_supervisor" / "catchup_state.json"
+    state_path.parent.mkdir(parents=True)
+    state_path.write_text(json.dumps({"completed_sessions": ["2026-11-27"], "failed_attempts": {}}))
+    decision = sync_supervisor.evaluate_catchup_decision(
+        project_root=repo, now=datetime(2026, 11, 27, 20, 0, tzinfo=sync_supervisor.IST)
+    )
+    assert decision["reason"] == "already_completed"
+    updated = sync_supervisor.record_catchup_outcome(state_path, session="2026-11-26", succeeded=True, exit_code=0)
+    assert updated["completed_sessions"] == ["2026-11-27", "2026-11-26"]
+
+
+def test_catchup_dry_run_reports_mode_and_run_id(monkeypatch, tmp_path: Path, capsys) -> None:
+    repo, data_root = _make_repo(tmp_path)
+    monkeypatch.setenv("DATA_ROOT", str(data_root))
+    _create_master_db(data_root / "masterdata.db")
+    _seed_run(repo, data_root, "run-core", core="completed", research=None)
+    rc = sync_supervisor.main(
+        ["--catchup", "--dry-run", "--project-root", str(repo), "--today", "2026-11-27", "--wait-seconds", "0", "--json"]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert (out["status"], out["mode"], out["run_id"]) == ("would_run", "research", "run-core")
+
+
+def test_research_only_catchup_skips_sync_and_passes_stage_set(monkeypatch, tmp_path: Path) -> None:
+    repo, data_root = _make_repo(tmp_path)
+    (repo / "scripts").mkdir()
+    (repo / "scripts" / "run_daily_shadow.sh").write_text("#!/bin/bash\n")
+    monkeypatch.setattr(
+        sync_supervisor, "run_sync_supervisor",
+        lambda **_: pytest.fail("research-only catch-up must skip the pre-pipeline sync"),
+    )
+    seen: dict = {}
+
+    def fake_run(cmd, cwd, env):
+        seen.update(env=env)
+        return type("Proc", (), {"returncode": 0})()
+
+    monkeypatch.setattr(sync_supervisor.subprocess, "run", fake_run)
+    args = sync_supervisor.build_parser().parse_args(["--project-root", str(repo), "--decision-session", "2026-11-27"])
+    assert sync_supervisor._execute_supervisor_and_pipeline(args, [], research_run_id="run-core") == 0
+    assert seen["env"]["STAGE_SET"] == "research"
+    assert seen["env"]["RUN_ID"] == "run-core"
+    assert seen["env"]["AUTO_SYNC"] == "0"
+
+
+def test_session_outcome_records_research_failure_after_successful_core(monkeypatch, tmp_path: Path, capsys) -> None:
+    repo, data_root = _make_repo(tmp_path)
+    monkeypatch.setenv("DATA_ROOT", str(data_root))
+    _seed_run(repo, data_root, "run-core", core="completed", research="failed")
+    supervisor_dir = data_root / "stage_store" / "sync_supervisor"
+    sync_supervisor._record_session_outcome(repo, supervisor_dir, "2026-11-27", 0, None)
+    state = json.loads((supervisor_dir / "catchup_state.json").read_text())
+    assert state["completed_sessions"] == []
+    assert state["research_failed_attempts"]["2026-11-27"]["attempts"] == 1
+    assert "research failed" in capsys.readouterr().out
+    # Research-only retry that now succeeds completes the session.
+    _seed_run(repo, data_root, "run-ok", core="completed", research="completed", session="2026-11-28")
+    sync_supervisor._record_session_outcome(repo, supervisor_dir, "2026-11-28", 0, "run-ok")
+    state = json.loads((supervisor_dir / "catchup_state.json").read_text())
+    assert state["completed_sessions"] == ["2026-11-28"]

@@ -1,0 +1,36 @@
+name: core_v1
+
+entry:
+  max_entry_rank: 20            # only the top-20 shortlist may enter
+  require_stage_2: true
+  require_price_above_sma200: true
+  require_sector_positive: false
+  min_volume_ratio: 0           # 0 = volume confirmation off
+
+stop:
+  method: atr
+  atr_multiple: 2.5             # stop = fill price - 2.5 * signal-day ATR
+
+exit:
+  emergency_exit_below_sma200: true
+  dma_whipsaw_buffer_pct: 0     # exit on any close below the 200-DMA
+  dma_exit_window: null         # no trailing short-DMA exit
+  exit_on_rank_deterioration: true
+  max_hold_rank: 50
+  rank_deterioration_bars: 3
+  exit_on_score_deterioration: false
+  time_stop_days: null
+
+sizing:
+  method: atr_risk
+  risk_per_trade_pct: 0.40      # percent of equity risked per trade (0.40 = 0.40%)
+  max_position_pct: 8.0
+
+constraints:
+  max_concurrent_positions: 6
+  max_stock_weight_pct: 8
+  max_sector_exposure_pct: 25
+  max_gross_exposure_pct: 50
+  max_portfolio_heat_pct: 8
+
+cost_bps_per_side: 15           # slippage + commission, applied to every fill price

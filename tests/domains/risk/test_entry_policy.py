@@ -159,3 +159,18 @@ def test_accumulates_multiple_reasons(make_candidate, make_market, empty_portfol
     assert {"not_stage_2", "below_sma200", "weak_sector", "volume_not_confirmed"} <= set(
         decision.reasons
     )
+
+
+def test_rank_below_one_is_missing_rank(make_candidate, market, empty_portfolio, base_config):
+    decision = evaluate_entry(make_candidate(rank=0), market, empty_portfolio, base_config)
+    assert decision.should_enter is False
+    assert "missing_rank" in decision.reasons
+
+
+def test_max_entry_rank_limits_entries(make_candidate, market, empty_portfolio, base_config):
+    from dataclasses import replace
+
+    cfg = replace(base_config, entry=replace(base_config.entry, max_entry_rank=20))
+    assert evaluate_entry(make_candidate(rank=20), market, empty_portfolio, cfg).should_enter is True
+    late = evaluate_entry(make_candidate(rank=21), market, empty_portfolio, cfg)
+    assert late.should_enter is False and "rank_above_max_entry_rank" in late.reasons

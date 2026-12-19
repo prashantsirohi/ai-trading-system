@@ -1,137 +1,104 @@
 # Stage: execute
 
-- **Purpose:** Convert ranked signals into paper (or live-scaffold) orders, persist fills, and update portfolio state.
+- **Purpose:** Advance the `core_v1` paper-trading book by one trading session and persist orders, fills, stops, drawdown, and artifacts.
 - **Audience:** Operator, developer, debugging
-- **Last verified:** 2026-09-12
-- **Source of truth:** [`src/ai_trading_system/pipeline/stages/execute.py`](../../src/ai_trading_system/pipeline/stages/execute.py), [`src/ai_trading_system/domains/execution/`](../../src/ai_trading_system/domains/execution/), [`src/ai_trading_system/domains/risk/`](../../src/ai_trading_system/domains/risk/)
+- **Last verified:** 2026-12-19
+- **Source of truth:** [`src/ai_trading_system/pipeline/stages/execute.py`](../../src/ai_trading_system/pipeline/stages/execute.py), [`src/ai_trading_system/domains/execution/paper_book.py`](../../src/ai_trading_system/domains/execution/paper_book.py), [`src/ai_trading_system/domains/execution/paper_engine.py`](../../src/ai_trading_system/domains/execution/paper_engine.py), [`config/risk_profiles/core_v1.yaml`](../../config/risk_profiles/core_v1.yaml)
 
 ---
 
 ## Live-trading disclaimer
 
-**Paper trading is the only verified execution path.** A `DhanExecutionAdapter` scaffold exists at [`adapters/dhan.py`](../../src/ai_trading_system/domains/execution/adapters/dhan.py) but its `place_order` raises `RuntimeError` unless `dry_run=True` ([`dhan.py:62-65`](../../src/ai_trading_system/domains/execution/adapters/dhan.py)). The stage wrapper hardcodes `PaperExecutionAdapter` ([`execute.py:187`](../../src/ai_trading_system/pipeline/stages/execute.py)) — there is no live adapter wired in. Production guardrails for live trading (kill-switch, position caps enforced against broker state, broker reconciliation) have **not been verified**. Do not enable live execution without a separate hardening pass.
+**Paper trading is the only verified and reachable execution path.** `ExecuteStage` and `paper_book.py` never import or instantiate broker adapters (`DhanExecutionAdapter`, `PaperExecutionAdapter`, or `ExecutionService`). Live broker execution remains disabled.
 
 ## Purpose
 
-Read rank/candidate outputs, apply risk + portfolio + regime gates, size positions, place paper orders through the local `PaperExecutionAdapter`, persist orders/fills to DuckDB, and update trailing stops. Emits trade-action and order/fill CSVs plus a portfolio-drawdown snapshot.
+Advance the isolated `core_v1` paper book through the shared pure session step (`paper_engine.step`), which is also used by `EngineBacktestRunner`. Exits and resting stops run every session; new entries respect trust, regime, pending-onboarding, and portfolio constraints.
 
 ## Entrypoints
 
 - Stage wrapper: [`src/ai_trading_system/pipeline/stages/execute.py::ExecuteStage`](../../src/ai_trading_system/pipeline/stages/execute.py)
-- Orchestrator order: runs after `events`, before `insight` — `PIPELINE_ORDER` in [`pipeline/orchestrator.py:41`](../../src/ai_trading_system/pipeline/orchestrator.py)
-- Invoked by CLI: `ai-trading-pipeline` (full) or `ai-trading-daily` (legacy 5-stage wrapper)
+- Orchestrator order: core stage — runs after `rank`, before `publish` (`CORE_STAGES` in [`pipeline/orchestrator.py`](../../src/ai_trading_system/pipeline/orchestrator.py))
+- Invoked by CLI: `ai-trading-pipeline`
 
 ## Input data
 
-- **Required artifact:** `rank.ranked_signals` ([`execute.py:160`](../../src/ai_trading_system/pipeline/stages/execute.py))
-- **Other rank outputs consumed via `ExecutionCandidateBuilder`:** breakout/pattern scans, ML overlay (when `--ml-mode` set), sector dashboard ([`candidate_builder.py`](../../src/ai_trading_system/domains/execution/candidate_builder.py))
-- **Risk profile:** `context.params["risk_profile"]` or `RISK_PROFILE` env var → loaded by [`risk/config.py::load_profile`](../../src/ai_trading_system/domains/risk/config.py); falls back to legacy `build_trade_actions` when unset ([`execute.py:47-60`](../../src/ai_trading_system/pipeline/stages/execute.py))
-- **Market regime:** `RegimeDetector.get_market_regime()` ([`execute.py:178`](../../src/ai_trading_system/pipeline/stages/execute.py))
-- **Prior execution state:** orders, fills, position stops, drawdown peak via `ExecutionStore`
-- **OHLCV (for MTM portfolio value):** read-only DuckDB query on `_catalog` table in `context.db_path` ([`execute.py:294-310`](../../src/ai_trading_system/pipeline/stages/execute.py))
+- **Rank artifacts:** `rank.ranked_signals` (entry shortlist), `rank.ranked_universe` (held-name exits and rank streaks), `rank.dashboard_payload` (data trust status, market regime, disagreement).
+- **Risk profile:** [`config/risk_profiles/core_v1.yaml`](../../config/risk_profiles/core_v1.yaml), with regime limits overlaid via `apply_regime_limits` (keeping `core_v1`'s `2.5 * ATR` stop).
+- **OHLCV and benchmark:** read-only DuckDB query on `_catalog`, `_catalog_quarantine`, and `universe_index_daily` in `context.db_path`.
+- **Feature store fallback:** `sma_200` and `atr_14` parquet files for held names absent from the rank frames.
+- **Historical ranks (missed sessions):** `rank_universe_history` in `control_plane.duckdb` via `universe_history(context.registry)`.
+- **Prior book state:** `paper_book_session` in domain-scoped `execution.duckdb`.
 
 ## Output artifacts
 
-Written under `data/pipeline_runs/<run_id>/execute/attempt_<n>/`:
+Written under `$DATA_ROOT/pipeline_runs/<run_id>/execute/attempt_<n>/`:
 
 | Artifact | File | Notes |
 |---|---|---|
-| `trade_actions` | `trade_actions.csv` | High-level actions (BUY/SELL/HOLD/SKIP) with reason |
-| `execution_decisions` | `execution_decisions.csv` | One normalized status/reason row per planned action |
-| `executed_orders` | `executed_orders.csv` | One row per placed order |
-| `executed_fills` | `executed_fills.csv` | One row per fill (paper fills synthesised by `PaperExecutionAdapter`) |
-| `positions` | `positions.csv` | Open positions after the cycle |
-| `execute_summary` | `execute_summary.json` | Full metadata: counts, regime, trust, drawdown, params |
+| `trade_actions` | `trade_actions.csv` | New pending orders generated at today's close |
+| `execution_decisions` | `execution_decisions.csv` | Enter/skip/exit decisions with reasons |
+| `executed_orders` | `executed_orders.csv` | Filled orders for the session |
+| `executed_fills` | `executed_fills.csv` | Fills (including `SPLIT` adjustments and cutover closes) |
+| `positions` | `positions.csv` | Open positions after mark-to-market |
+| `paper_book` | `paper_book.json` | Full summary for `00_Today` and Telegram |
+| `execute_summary` | `execute_summary.json` | Metadata, regime, trust, entry gate, processed sessions |
 
-Persistent state written to **`data/execution.duckdb`** (default in [`store.py`](../../src/ai_trading_system/domains/execution/store.py)) — tables: `execution_decision`, `execution_submission_intent`, `execution_order`, `execution_fill`, `execution_trade_note`, `execution_position_stop`, plus drawdown snapshots.
+Persistent state is written to domain-scoped **`execution.duckdb`** (under `ensure_domain_layout(data_domain=...)`): `paper_book_session` plus `book_id`-tagged rows in `execution_order`, `execution_fill`, `execution_position_stop`, and `execution_drawdown`.
 
 ## Main modules
 
-- [`domains/execution/service.py::ExecutionService`](../../src/ai_trading_system/domains/execution/service.py) — submit/refresh orders, persist stop on fill, trailing-stop maintenance
-- [`domains/execution/autotrader.py::AutoTrader`](../../src/ai_trading_system/domains/execution/autotrader.py) — turn ranked rows into actions; applies entry/exit policies, portfolio constraints, heat gate
-- [`domains/execution/candidate_builder.py::ExecutionCandidateBuilder`](../../src/ai_trading_system/domains/execution/candidate_builder.py) — load rank artifacts; build `ExecutionRequest` from `context.params`
-- [`domains/execution/portfolio.py::PortfolioManager`](../../src/ai_trading_system/domains/execution/portfolio.py) — open positions, exposure, sector caps
-- [`domains/execution/policies.py`](../../src/ai_trading_system/domains/execution/policies.py) — ATR position sizing, exit policies
-- [`domains/execution/store.py::ExecutionStore`](../../src/ai_trading_system/domains/execution/store.py) — DuckDB persistence (`data/execution.duckdb`)
-- [`domains/execution/adapters/paper.py::PaperExecutionAdapter`](../../src/ai_trading_system/domains/execution/adapters/paper.py) — deterministic paper fills + NSE transaction-cost model
-- [`domains/execution/adapters/dhan.py::DhanExecutionAdapter`](../../src/ai_trading_system/domains/execution/adapters/dhan.py) — dry-run scaffold only (see disclaimer above)
-- [`domains/risk/`](../../src/ai_trading_system/domains/risk/) — `TradingRuleEngine` shared with backtesting (entry/exit/stop/sizing, single source of truth)
+- [`domains/execution/paper_engine.py`](../../src/ai_trading_system/domains/execution/paper_engine.py) — pure in-memory `step(book, session, bars, candidates, exit_ranks, markets, config)` shared with `EngineBacktestRunner`
+- [`domains/execution/paper_book.py`](../../src/ai_trading_system/domains/execution/paper_book.py) — loads/saves `core_v1` through `ExecutionStore`, handles cutover, missed sessions, split adjustments, and ledger serialization
+- [`domains/execution/store.py::ExecutionStore`](../../src/ai_trading_system/domains/execution/store.py) — DuckDB persistence and `execution_batch_lock`
+- [`domains/execution/service.py::ExecutionService`](../../src/ai_trading_system/domains/execution/service.py) — retained for idempotent manual/API service calls and trailing-stop helpers (not imported by `ExecuteStage`)
+- [`domains/risk/`](../../src/ai_trading_system/domains/risk/) — `TradingRuleEngine`, entry/exit/sizing/stop policies, and `portfolio_constraints.py`
 
 ## Process flow
 
-1. Require `rank.ranked_signals` artifact.
-2. Build `ExecutionRequest` from `context.params` (capital, top-N, ML horizon, breakout linkage, regime overrides, portfolio-constraint toggles, etc. — full key list in `ExecuteStage.PARAMETER_KEYS`, [`execute.py:104-130`](../../src/ai_trading_system/pipeline/stages/execute.py)).
-3. Resolve risk profile (`risk_profile` param or `RISK_PROFILE` env). If set, `TradingRuleEngine` drives entries/exits/sizing/stops; else fall back to legacy `build_trade_actions`.
-4. Detect market regime (`RegimeDetector`) — used for sizing multiplier.
-5. Construct `ExecutionStore` → `PortfolioManager` → `ExecutionService(PaperExecutionAdapter)` → `AutoTrader`.
-6. `AutoTrader.run(...)` holds the execution-ledger batch lock while producing `actions`, `executions`, and `positions_before/after`. Defaults: order_type=MARKET, product_type=INTRADAY, validity=DAY. Pipeline-generated correlation IDs are scoped to `run_id`, so a retry of the same run is stable while a later run can legitimately trade the symbol again. Before adapter dispatch, `ExecutionService` durably reserves the intent, replays a completed identical key, rejects conflicting reuse, and leaves unknown outcomes for explicit reconciliation without redispatch.
-   Exit counters use `context.run_date` as the decision date, with `last_counter_date` stored in stop metadata. Entry initializes the marker; only a later date increments holding and deterioration counters. Same-date retries and older dates leave counters unchanged. Preview/disabled runs may calculate prospective decisions but do not persist counter changes. Standalone `AutoTrader.run` callers should supply `decision_date`; omission uses the current UTC date. This counts evaluated decision dates, not elapsed calendar days or reconstructed missing market sessions.
-7. If `execution_enabled` and not preview: refresh trailing stops via `service.maintain_trailing_stops(...)` using current prices + ATR from ranked df.
-8. Compute MTM portfolio value, record intraday drawdown snapshot (and EOD if `is_eod`).
-9. Normalize every action as `EXECUTED`, `REJECTED`, `SUPPRESSED`, `PREVIEW`,
-   or `ERROR`, persist the decision, and reconcile action/decision/order counts.
-10. Write CSVs + `execute_summary.json`.
+1. Read `ranked_signals`, `ranked_universe`, and `dashboard_payload` from the `rank` stage.
+2. Exclude symbols pending universe onboarding from `ranked_signals` via `domains.ingest.onboarding_gate`.
+3. Load `core_v1.yaml` and overlay regime limits (`max_concurrent_positions`, `max_stock_weight_pct`, `max_sector_exposure_pct`, `max_gross_exposure_pct`, `risk_per_trade_pct`) while preserving `core_v1`'s stop multiple.
+4. Compute `entry_block_reason` (`rank_missing`, `data_trust_*`, `regime_unknown`, `raw_regime_override`). Blocked entries never disable stops or exits.
+5. Acquire `store.execution_batch_lock()` on the domain-scoped `execution.duckdb`.
+6. For each unprocessed trading session up to `run_date`:
+   - Apply split adjustments (`adjustment_factor` ratio across sessions).
+   - At open: fill pending SELLs (crediting cash), then fill pending BUYs in rank order (cancelling on missing bar or `gap_below_stop`, trimming quantity on fill limits).
+   - Intraday: fill resting `hard_stop` when `low <= stop` at `min(open, stop)` minus costs.
+   - At close: increment `bars_held` and rank/score streaks, then run `TradingRuleEngine.generate_order_intents` to queue next-session `PENDING` orders. Pending buys are included in the held-name lookup so entry-day close exits are evaluated even if the symbol drops off `ranked_signals`.
+   - Mark to market: compute equity = cash + market value and drawdown against this book's all-time `peak_equity`.
+7. On the first session of a new book, close legacy (`book_id IS NULL`) open positions with reason `book_cutover` at their last trusted close; legacy history stays stored but is excluded from `core_v1` cash, P&L, and drawdown.
+8. Save session state and ledger rows atomically; re-running an already-processed `run_date` returns the stored summary unchanged.
 
 ## DQ / trust gates
 
-- `data_trust_status` and `trust_confidence` propagated from rank/candidate stage into summary metadata.
-- Stage-2 (`stage2_gate`), breakout-linkage tier counts surfaced in summary.
-- Heat gate: `execution_heat_gate_threshold` (default `0.08`) — before each
-  buy submission, projects existing risk plus the candidate's stop risk and
-  risk reserved by earlier accepted buys in the same batch. The buy is
-  suppressed with `PORTFOLIO_HEAT_LIMIT` when projected cumulative heat exceeds
-  the threshold; suppressed actions create no order and consume no reservation.
-- Competing AutoTrader batches for the same execution store are serialized by a
-  store-adjacent inter-process lock, so each batch reloads positions and heat
-  after the prior batch finishes.
-- Risk-profile-driven gates: position count cap, sector exposure cap, single-stock weight cap (all in `ExecutionRequest`).
-- `canary` mode: when `context.params["canary"]` is truthy and `canary_blocked` is set, blocks execution and records `canary_blocked: true` in metadata.
+- Untrusted (`blocked`, or `degraded` when `block_degraded_execution` is set) data blocks new entries unless `allow_untrusted_execution` is enabled; stops and exits continue on trusted bars.
+- Unknown regime or active `execution_raw_regime_overrides_on_disagreement` blocks new entries.
+- Portfolio limits enforced at both signal time and fill time: position count, single-stock weight, sector exposure, gross exposure, cash sufficiency, and cumulative portfolio heat (<= 8%).
+- `data_domain` isolates storage so research runs never open the live `execution.duckdb`.
+- Pending onboarding exclusion runs independently in `ExecuteStage` before `TodayRank`.
 
 ## Failure modes
 
-- **Missing rank artifact:** `context.require_artifact("rank", "ranked_signals")` raises and aborts the stage.
-- **Live Dhan request:** if a future caller passes `dry_run=False`, the adapter raises `RuntimeError("Live Dhan execution is intentionally disabled...")`.
-- **Risk profile not found:** `load_profile(name)` raises if YAML missing under `config/risk_profiles/`.
-- **DuckDB connect failure for MTM query:** caught and swallowed; portfolio value falls back to entry-cost approximation ([`execute.py:311-312`](../../src/ai_trading_system/pipeline/stages/execute.py)).
-- **Regime detector failure:** caught; regime defaults to request value or `"TREND"`.
+- **Non-trading session:** returns the last stored summary without stepping the book.
+- **Missing bar for a symbol:** pending BUYs expire after one session (`expired_no_bar`); pending SELLs stay carried until the name trades.
+- **Missed pipeline sessions:** processes each missed session in order from stored prices with entries disabled; rank streaks advance only when stored `rank_universe_history` exists.
 
 ## Retry behavior
 
-Each invocation writes to a fresh `attempt_<n>` directory; orchestrator retry policy is per-stage. Order submission is idempotent when the caller supplies a non-empty correlation ID: the durable intent is reserved before dispatch, identical completed retries return the first persisted order/fills, conflicting payloads are rejected, and an unknown outcome returns `RECONCILIATION_REQUIRED`. `ExecutionService.reconcile_submission()` asks a capable adapter for the original outcome and never submits a replacement. Calls without a correlation ID retain normal create-new-order behavior.
-
-Stops are reconciled from the cumulative fill ledger after submit, refresh,
-cancel, and recovered outcomes. Unfilled orders do not change stop state; partial
-buys protect filled quantity; partial sells retain protection for remaining
-quantity; zero net position deactivates the stop.
+`paper_book.advance_book` checks `store.load_paper_session(BOOK_ID)` inside `execution_batch_lock()`. Re-running a session on or before the last processed date returns the stored summary without duplicating orders, fills, or equity snapshots.
 
 ## Downstream consumers
 
-- [`insight` stage](insight.md): reads `execute.positions` to derive `portfolio_symbols`.
-- [`publish` stage](publish.md): portfolio handler re-pulls live state via `daily_pipeline.run_portfolio_analysis()`; not via execute artifacts directly.
-- [`perf_tracker`](perf_tracker.md): does not read execute artifacts (operates on rank cohort only).
-- FastAPI execution console: queries `data/execution.duckdb` directly via `ui/execution_api/routes/`.
+- [`publish` stage](publish.md): `00_Today` tab and Telegram summary read `execute.paper_book`.
+- FastAPI execution console: queries `execution.duckdb` directly.
 
 ## Commands
 
 ```bash
-# Full pipeline (runs all 11 stages including execute)
+# Run core pipeline including execute
 ai-trading-pipeline
 
-# Legacy 5-stage daily (ingest -> features -> rank -> execute -> publish)
-ai-trading-daily
-
-# Engine-driven paper trading with a named profile
-RISK_PROFILE=balanced_swing ai-trading-pipeline
-
-# Inspect persisted fills
-duckdb data/execution.duckdb -c "SELECT symbol_id, side, quantity, price, filled_at FROM execution_fill ORDER BY filled_at DESC LIMIT 20;"
+# Inspect core_v1 fills
+duckdb "$DATA_ROOT/execution.duckdb" -c "SELECT symbol_id, side, quantity, price, filled_at FROM execution_fill WHERE book_id = 'core_v1' ORDER BY filled_at DESC LIMIT 20;"
 ```
-
-See [`../risk_engine_runbook.md`](../_legacy/archived_2026-05-16/risk_engine_runbook.md) for the full risk-profile operator guide (profile authoring, smoke checks, troubleshooting).
-
-Operational admission excludes identities pending universe onboarding using
-`domains.ingest.onboarding_gate`. Ranking filters before scoring and when
-consuming reused results; execution independently filters new-entry candidates
-from saved rank artifacts. Completed onboarding lifts the exclusion. Research
-does not consume this mutable operational state; existing-position exits remain
-separate. Corrupt admission state fails closed. No full feature rebuild is needed.

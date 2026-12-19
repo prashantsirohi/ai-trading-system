@@ -52,11 +52,11 @@ _FINAL_REVIEW_MANUAL_DEFAULTS = (
     "Validate technical setup, valuation comfort, and forward EPS before entry consideration", "",
 )
 OPERATOR_TAB_ORDER = [
-    "00_Decision",
-    "00_Daily_Review_Pilot",
-    "01_Daily_Report",
+    "00_Today",
+    WATCHLIST_CURRENT_SHEET,
     PORTFOLIO_SHEET,
     "04_Sector_Leadership",
+    "05_Market_Breadth",
 ]
 
 
@@ -491,7 +491,7 @@ def publish_final_review_pilot(
 
     top_rows = [
         [f"Final Review Pilot — {run_date}"],
-        [f"Run: {run_id} • Output: {str(summary.get('status') or '').upper()} • {len(active_rows)} selected reviews • Policy: {summary.get('policy_snapshot', {}).get('version', 'final-review-adapter-v2')}"],
+        [f"Run: {run_id} • Output: {str(summary.get('status') or '').upper()} • {len(active_rows)} selected reviews • Policy: {summary.get('policy_snapshot', {}).get('version', 'final-review-adapter-v3')}"],
         ["Auto-refreshed from this run's shadow final-review output. Operator fields persist by exchange and symbol. Shadow evidence only; execution controls remain separate."],
     ]
     manager.update_worksheet_values(sheet, top_rows, range_name="A1:A3")

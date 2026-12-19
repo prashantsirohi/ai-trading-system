@@ -5,16 +5,21 @@ from dataclasses import replace
 from pathlib import Path
 import uuid
 
+from datetime import date, timedelta
+
+import duckdb
 import pandas as pd
 import pytest
 
 from ai_trading_system.domains.execution import (
-    AutoTrader,
     ExecutionService,
     ExecutionStore,
     PaperExecutionAdapter,
     PortfolioManager,
+    paper_book,
 )
+from ai_trading_system.domains.execution.paper_book import TodayRank
+from ai_trading_system.domains.risk import load_profile
 from ai_trading_system.domains.execution.models import FillRecord, OrderIntent, OrderRecord, utcnow
 
 
@@ -200,40 +205,60 @@ def test_cancel_after_partial_buy_preserves_stop_for_filled_quantity(tmp_path: P
 
 
 def test_concurrent_batches_share_one_heat_boundary(tmp_path: Path) -> None:
-    store = ExecutionStore(tmp_path)
-
-    def run(ranked: pd.DataFrame) -> dict:
-        service = ExecutionService(
-            store,
-            PaperExecutionAdapter(slippage_bps=0),
-            risk_manager=_FixedRiskManager(),
-        )
-        return AutoTrader(service, PortfolioManager(store)).run(
-            ranked_df=ranked,
-            target_position_count=len(ranked),
-            buy_quantity=10,
-            capital=1_000.0,
-            heat_gate_threshold=0.15,
-        )
-
-    aaa = pd.DataFrame(
-        [{"symbol_id": "AAA", "exchange": "NSE", "close": 100.0, "atr_14": 5.0}]
+    d1, d2 = date(2026, 6, 1), date(2026, 6, 2)
+    store = ExecutionStore(tmp_path, db_path=tmp_path / "execution.duckdb")
+    db_path = tmp_path / "ohlcv.duckdb"
+    seed = duckdb.connect(str(db_path))
+    seed.execute(
+        "CREATE TABLE _catalog (symbol_id VARCHAR, exchange VARCHAR, timestamp TIMESTAMP, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, validation_status VARCHAR, adjustment_factor DOUBLE)"
     )
-    both = pd.DataFrame(
-        [
-            {"symbol_id": "AAA", "exchange": "NSE", "close": 100.0, "atr_14": 5.0},
-            {"symbol_id": "BBB", "exchange": "NSE", "close": 100.0, "atr_14": 5.0},
-        ]
+    seed.execute("CREATE TABLE _catalog_quarantine (symbol_id VARCHAR, exchange VARCHAR, trade_date DATE, status VARCHAR)")
+    seed.execute("CREATE TABLE universe_index_daily (universe_id VARCHAR, index_type VARCHAR, date DATE, level DOUBLE)")
+    for d in (d1, d2):
+        for sym in ("AAA", "BBB"):
+            seed.execute("INSERT INTO _catalog VALUES (?,'NSE',?,100,101,99,100,'trusted_primary',1.0)", [sym, d])
+    seed.close()
+
+    from dataclasses import replace
+
+    base_cfg = load_profile("core_v1", strict=True)
+    cfg = replace(
+        base_cfg,
+        sizing=replace(base_cfg.sizing, risk_per_trade_pct=1.0, max_position_pct=100.0),
+        constraints=replace(
+            base_cfg.constraints,
+            max_concurrent_positions=5,
+            max_stock_weight_pct=100.0,
+            max_sector_exposure_pct=100.0,
+            max_gross_exposure_pct=100.0,
+            max_portfolio_heat_pct=1.5,
+        ),
     )
+
+    def _frame(symbols: list[str]) -> pd.DataFrame:
+        return pd.DataFrame([
+            {"symbol_id": s, "exchange": "NSE", "rank_position": i, "eligible_rank": True,
+             "close": 100.0, "composite_score": 90.0 - i, "is_stage2_uptrend": True,
+             "sector_name": f"S{i}", "atr_14": 4.0, "sma_200": 90.0}
+            for i, s in enumerate(symbols, 1)
+        ])
+
+    def run_day(day: date, symbols: list[str]) -> dict:
+        conn = duckdb.connect(str(db_path), read_only=True)
+        try:
+            with store.execution_batch_lock():
+                return paper_book.advance_book(
+                    store, conn, feature_store_dir=tmp_path / "features", run_id=f"r-{day}-{len(symbols)}",
+                    run_date=day, config=cfg, today=TodayRank(_frame(symbols), _frame(symbols), "bull", True, None),
+                )
+        finally:
+            conn.close()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        list(pool.map(run, [aaa, both]))
+        list(pool.map(lambda syms: run_day(d1, syms), [["AAA"], ["AAA", "BBB"]]))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda syms: run_day(d2, syms), [["AAA"], ["AAA", "BBB"]]))
 
-    heat_ok, heat = PortfolioManager(store).check_heat_gate(
-        PortfolioManager(store).open_positions(),
-        capital=1_000.0,
-        threshold=0.15,
-    )
-    assert heat_ok is True
-    assert heat <= 0.15
-    assert len(store.list_fills()) == 1
+    final = results[0]["paper_book"]
+    assert final["heat_pct"] <= 1.5 + 1e-9
+    assert len(final["positions"]) == 1

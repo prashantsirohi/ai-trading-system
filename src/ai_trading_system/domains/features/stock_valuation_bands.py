@@ -66,19 +66,14 @@ def refresh_stock_valuation_bands(
                 latest_rows=int(len(latest)),
                 latest_date=latest_date,
             )
-        source = _load_source(conn, universe_id=universe_id, to_date=to_date)
-        if source.empty:
-            _write_output(pd.DataFrame(), output_csv)
-            return StockValuationBandsResult("empty", 0, 0, None, None, 0, None)
-        bands = _build_bands(
-            source,
+        bands = _build_bands_sql(
+            conn,
+            universe_id=universe_id,
+            from_date=from_date,
+            to_date=to_date,
             min_history_days_3y=int(min_history_days_3y),
             min_history_days_5y=int(min_history_days_5y),
         )
-        if from_date:
-            bands = bands.loc[pd.to_datetime(bands["date"]).dt.date >= pd.Timestamp(from_date).date()].copy()
-        if to_date:
-            bands = bands.loc[pd.to_datetime(bands["date"]).dt.date <= pd.Timestamp(to_date).date()].copy()
         if bands.empty:
             _write_output(pd.DataFrame(), output_csv)
             return StockValuationBandsResult("empty", 0, 0, None, None, 0, None)
@@ -170,75 +165,89 @@ def _load_latest_bands(
     ).df()
 
 
-def _load_source(conn: duckdb.DuckDBPyConnection, *, universe_id: str, to_date: str | None) -> pd.DataFrame:
-    filters = ["universe_id = ?"]
-    params: list[str] = [universe_id]
+_SYMBOL_BATCH = 100
+_SPECS = {"pe": "pe_ttm", "ps": "ps_ttm", "pb": "pb"}
+
+
+def _build_bands_sql(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    universe_id: str,
+    from_date: str | None,
+    to_date: str | None,
+    min_history_days_3y: int,
+    min_history_days_5y: int,
+) -> pd.DataFrame:
+    """Compute window stats only for output dates; windows are the last N rows per symbol."""
+
+    to_filter = " AND date <= CAST(? AS DATE)" if to_date else ""
+    to_params = [str(to_date)[:10]] if to_date else []
+    out_filter = ""
+    out_params: list[str] = []
+    if from_date:
+        out_filter += " AND date >= CAST(? AS DATE)"
+        out_params.append(str(from_date)[:10])
     if to_date:
-        filters.append("date <= CAST(? AS DATE)")
-        params.append(str(to_date)[:10])
-    return conn.execute(
-        f"""
-        SELECT
-            universe_id,
-            date,
-            symbol,
-            sector_name,
-            pe_ttm,
-            ps_ttm,
-            pb
-        FROM stock_valuation_daily
-        WHERE {' AND '.join(filters)}
-        ORDER BY universe_id, symbol, date
-        """,
-        params,
-    ).df()
-
-
-def _build_bands(
-    source: pd.DataFrame,
-    *,
-    min_history_days_3y: int,
-    min_history_days_5y: int,
-) -> pd.DataFrame:
-    frame = source.copy()
-    frame.loc[:, "date"] = pd.to_datetime(frame["date"]).dt.date
-    for column in ("pe_ttm", "ps_ttm", "pb"):
-        frame.loc[:, column] = pd.to_numeric(frame[column], errors="coerce")
-        frame.loc[~frame[column].gt(0), column] = pd.NA
-    frame = frame.sort_values(["universe_id", "symbol", "date"], kind="stable").reset_index(drop=True)
-    output = []
-    for _, group in frame.groupby(["universe_id", "symbol"], sort=False):
-        output.append(
-            _build_symbol_bands(
-                group.reset_index(drop=True),
-                min_history_days_3y=min_history_days_3y,
-                min_history_days_5y=min_history_days_5y,
+        out_filter += " AND date <= CAST(? AS DATE)"
+        out_params.append(str(to_date)[:10])
+    symbols = [
+        row[0]
+        for row in conn.execute(
+            f"SELECT DISTINCT symbol FROM stock_valuation_daily WHERE universe_id = ?{out_filter} ORDER BY symbol",
+            [universe_id, *out_params],
+        ).fetchall()
+    ]
+    aggregates = []
+    for prefix in _SPECS:
+        for years, window in (("3y", WINDOW_3Y), ("5y", WINDOW_5Y)):
+            win = f"w.rn > o.rn - {window}"
+            aggregates.append(f"median(w.{prefix}_v) FILTER (WHERE {win}) AS {prefix}_median_{years}")
+            aggregates.append(
+                f"CASE WHEN o.{prefix}_v IS NULL THEN NULL ELSE "
+                f"count(w.{prefix}_v) FILTER (WHERE {win} AND w.{prefix}_v <= o.{prefix}_v) * 100.0 "
+                f"/ count(w.{prefix}_v) FILTER (WHERE {win}) END AS {prefix}_pctile_{years}"
             )
+    value_cols = ", ".join(
+        f"CASE WHEN {col} > 0 AND NOT isnan({col}) THEN {col} END AS {prefix}_v" for prefix, col in _SPECS.items()
+    )
+    group_cols = "o.universe_id, o.date, o.symbol, o.sector_name, o.rn, " + ", ".join(
+        f"o.{prefix}_v" for prefix in _SPECS
+    )
+    sql = f"""
+        WITH s AS (
+            SELECT universe_id, date, symbol, sector_name, {value_cols},
+                   row_number() OVER (PARTITION BY symbol ORDER BY date) AS rn
+            FROM stock_valuation_daily
+            WHERE universe_id = ?{to_filter} AND symbol IN ({{placeholders}})
         )
-    bands = pd.concat(output, ignore_index=True) if output else pd.DataFrame()
-    bands.loc[:, "created_at"] = pd.Timestamp.utcnow().tz_localize(None)
-    return bands[_columns()]
-
-
-def _build_symbol_bands(
-    group: pd.DataFrame,
-    *,
-    min_history_days_3y: int,
-    min_history_days_5y: int,
-) -> pd.DataFrame:
-    out = group[["universe_id", "date", "symbol", "sector_name", "pe_ttm", "ps_ttm", "pb"]].copy()
-    out.loc[:, "observations_3y"] = pd.Series(range(1, len(out) + 1), index=out.index).clip(upper=WINDOW_3Y)
-    out.loc[:, "observations_5y"] = pd.Series(range(1, len(out) + 1), index=out.index).clip(upper=WINDOW_5Y)
-    specs = {"pe": "pe_ttm", "ps": "ps_ttm", "pb": "pb"}
-    for prefix, column in specs.items():
-        values = pd.to_numeric(out[column], errors="coerce")
-        out.loc[:, f"{prefix}_median_3y"] = values.rolling(WINDOW_3Y, min_periods=1).median()
-        out.loc[:, f"{prefix}_median_5y"] = values.rolling(WINDOW_5Y, min_periods=1).median()
-        out.loc[:, f"{prefix}_pctile_3y"] = values.rolling(WINDOW_3Y, min_periods=1).apply(_last_percentile, raw=False)
-        out.loc[:, f"{prefix}_pctile_5y"] = values.rolling(WINDOW_5Y, min_periods=1).apply(_last_percentile, raw=False)
-        out.loc[:, f"{prefix}_vs_3y_median_pct"] = _vs_median(values, out[f"{prefix}_median_3y"])
-        out.loc[:, f"{prefix}_vs_5y_median_pct"] = _vs_median(values, out[f"{prefix}_median_5y"])
-    scored = out.apply(
+        SELECT o.universe_id, o.date, o.symbol, o.sector_name,
+               o.pe_v AS pe_ttm, o.ps_v AS ps_ttm, o.pb_v AS pb,
+               {', '.join(aggregates)},
+               least(o.rn, {WINDOW_3Y}) AS observations_3y,
+               least(o.rn, {WINDOW_5Y}) AS observations_5y
+        FROM (SELECT * FROM s WHERE true{out_filter}) o
+        JOIN s w ON w.symbol = o.symbol AND w.rn BETWEEN o.rn - {WINDOW_5Y - 1} AND o.rn
+        GROUP BY {group_cols}
+        ORDER BY o.symbol, o.date
+    """
+    frames = []
+    for start in range(0, len(symbols), _SYMBOL_BATCH):
+        batch = symbols[start : start + _SYMBOL_BATCH]
+        placeholders = ", ".join("?" for _ in batch)
+        frames.append(
+            conn.execute(
+                sql.replace("{placeholders}", placeholders),
+                [universe_id, *to_params, *batch, *out_params],
+            ).df()
+        )
+    if not frames:
+        return pd.DataFrame()
+    bands = pd.concat(frames, ignore_index=True)
+    for prefix, column in _SPECS.items():
+        values = bands[column]
+        bands[f"{prefix}_vs_3y_median_pct"] = _vs_median(values, bands[f"{prefix}_median_3y"])
+        bands[f"{prefix}_vs_5y_median_pct"] = _vs_median(values, bands[f"{prefix}_median_5y"])
+    scored = bands.apply(
         lambda row: _score_row(
             row,
             min_history_days_3y=min_history_days_3y,
@@ -247,21 +256,11 @@ def _build_symbol_bands(
         axis=1,
         result_type="expand",
     )
-    out.loc[:, "valuation_history_score"] = scored["score"]
-    out.loc[:, "valuation_history_bucket"] = scored["bucket"]
-    out.loc[:, "valuation_reason"] = scored["reason"]
-    return out
-
-
-def _last_percentile(values: pd.Series) -> float:
-    valid = pd.to_numeric(values, errors="coerce").dropna()
-    valid = valid.loc[valid.gt(0)]
-    if valid.empty:
-        return float("nan")
-    current = pd.to_numeric(pd.Series([values.iloc[-1]]), errors="coerce").iloc[0]
-    if pd.isna(current) or current <= 0:
-        return float("nan")
-    return float(valid.le(current).mean() * 100.0)
+    bands["valuation_history_score"] = scored["score"]
+    bands["valuation_history_bucket"] = scored["bucket"]
+    bands["valuation_reason"] = scored["reason"]
+    bands["created_at"] = pd.Timestamp.utcnow().tz_localize(None)
+    return bands[_columns()]
 
 
 def _vs_median(values: pd.Series, median: pd.Series) -> pd.Series:

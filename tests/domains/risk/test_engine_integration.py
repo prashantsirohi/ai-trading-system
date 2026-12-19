@@ -3,6 +3,9 @@
 from dataclasses import replace
 from datetime import date
 
+import pytest
+
+from ai_trading_system.domains.risk import rule_engine
 from ai_trading_system.domains.risk import (
     CandidateSignal,
     MarketSnapshot,
@@ -136,3 +139,32 @@ def test_symbol_exited_this_tick_is_not_reentered_same_tick(
     assert any(i.intent_kind == "exit" and i.symbol_id == "ACME" for i in intents)
     assert not any(i.intent_kind == "entry" and i.symbol_id == "ACME" for i in intents)
     assert any(i.intent_kind == "entry" and i.symbol_id == "NEW" for i in intents)
+
+
+def test_exit_subtracts_sold_sector_weight_and_credits_cash(
+    make_candidate, make_market, make_position, base_config, monkeypatch
+):
+    sold = make_position(symbol_id="SOLD", sector="TECH", shares=100, entry_price=100.0)
+    kept = make_position(symbol_id="KEPT", sector="TECH", shares=100, entry_price=100.0, stop_price=1.0)
+    portfolio = PortfolioSnapshot(
+        cash=1_000.0, equity=100_000.0, positions=(sold, kept), sector_exposure={"TECH": 0.20}
+    )
+    # SOLD closes at 50: below its 88 stop -> hard_stop. Worth 5_000 = 5% of equity.
+    markets = {
+        "SOLD": make_market(symbol_id="SOLD", close=50.0, low=50.0),
+        "KEPT": make_market(symbol_id="KEPT", close=100.0),
+        "NEW": make_market(symbol_id="NEW", close=100.0),
+    }
+    seen = {}
+    original = rule_engine.check_constraints
+
+    def spy(candidate, market, shares, running, config, **kw):
+        seen["cash"], seen["tech"] = running.cash, running.sector_exposure["TECH"]
+        return original(candidate, market, shares, running, config, **kw)
+
+    monkeypatch.setattr(rule_engine, "check_constraints", spy)
+    TradingRuleEngine(base_config).generate_order_intents(
+        [make_candidate(symbol_id="NEW")], markets, portfolio
+    )
+    assert seen["cash"] == pytest.approx(1_000.0 + 5_000.0)
+    assert seen["tech"] == pytest.approx(0.20 - 0.05)

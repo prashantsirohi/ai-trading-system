@@ -73,6 +73,7 @@ RANKED_SIGNAL_COLUMNS: tuple[str, ...] = (
     "composite_score_adjusted",
     "rank_mode",
     "eligible_rank",
+    "rank_position",
     "rejection_reasons",
     "penalty_score",
     "rank_confidence",

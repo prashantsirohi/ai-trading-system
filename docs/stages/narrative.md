@@ -14,7 +14,7 @@ Runs the market-report LLM against the combined insight packet and analyst brief
 ## Entrypoints
 
 - Stage wrapper: [`src/ai_trading_system/pipeline/stages/narrative.py::NarrativeStage`](../../src/ai_trading_system/pipeline/stages/narrative.py)
-- Runs after `insight`, before `publish` (`PIPELINE_ORDER` in [`pipeline/orchestrator.py:41`](../../src/ai_trading_system/pipeline/orchestrator.py))
+- Research stage: runs after `insight`, before `daily_review`/`perf_tracker` (`PIPELINE_ORDER` in [`pipeline/orchestrator.py:41`](../../src/ai_trading_system/pipeline/orchestrator.py))
 
 ## Input data
 

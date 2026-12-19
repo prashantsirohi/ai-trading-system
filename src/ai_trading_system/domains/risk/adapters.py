@@ -130,7 +130,11 @@ def market_from_row(
 
     atr_14 = atr_override
     if atr_14 is None:
-        atr_14 = _coerce_float(row.get("atr_14") or extra.get("atr_14")) or 0.0
+        atr_14 = _coerce_float(row.get("atr_14") or extra.get("atr_14"))
+    if atr_14 is None:
+        # atr_pct is in percentage points (2.5 = 2.5% of close).
+        atr_pct = _coerce_float(row.get("atr_pct") or extra.get("atr_pct"))
+        atr_14 = atr_pct / 100.0 * close if atr_pct is not None else 0.0
 
     return MarketSnapshot(
         symbol_id=str(row.get("symbol_id") or ""),

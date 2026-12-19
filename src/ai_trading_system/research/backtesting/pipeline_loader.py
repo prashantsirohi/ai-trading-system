@@ -84,5 +84,8 @@ def load_ranked_by_date(
             df = df[df["symbol_id"].astype(str).str.upper().isin(symbol_filter)]
         if df.empty:
             continue
-        out[run_date] = df.reset_index(drop=True)
+        df = df.reset_index(drop=True)
+        if "rank_position" not in df.columns:  # ranked CSVs are written best-first
+            df["rank_position"] = df.index + 1
+        out[run_date] = df
     return out

@@ -21,6 +21,7 @@ from typing import Any, Iterable
 import duckdb
 import pandas as pd
 
+from ai_trading_system.domains.ingest.backup_retention import log_retention_dry_run
 from ai_trading_system.analytics.data_trust import (
     annotate_provider_reconciliation,
     ensure_data_trust_schema,
@@ -519,6 +520,7 @@ def backfill_bse_bhavcopy(
             symbols=sorted(per_symbol), exchanges=["BSE"], feature_types=FEATURE_TYPES,
             incremental=True, tail_bars=252, full_rebuild=False,
         )
+    log_retention_dry_run(paths)
     return report
 
 

@@ -27,8 +27,14 @@ def run(
     registry = RegistryStore(root, db_path=control_plane, initialize=False, allow_migrations=False)
     result = evaluate_session_gate(registry, run_id)
     payload = result.to_dict()
+    # Core and research are reported separately; check ids and verdict file are unchanged.
+    session = registry.session_stage_status(run_id)
+    payload["core_status"], payload["research_status"] = session["core"], session["research"]
     if output_root is not None:
-        payload["artifacts"] = [str(p) for p in write_session_gate_artifacts(result, output_root)]
+        paths = write_session_gate_artifacts(result, output_root)
+        verdict = paths[0]
+        verdict.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        payload["artifacts"] = [str(p) for p in paths]
     payload["exit_code"] = int(fail_on_not_counted and not result.day_counts)
     return payload
 

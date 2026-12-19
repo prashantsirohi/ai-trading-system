@@ -4,7 +4,7 @@ import pandas as pd
 
 from ai_trading_system.analytics.risk_manager import compute_atr_position_size as risk_compute_atr_position_size
 from ai_trading_system.analytics.risk_manager import RiskManager
-from ai_trading_system.domains.execution.policies import compute_atr_position_size as policy_compute_atr_position_size
+from ai_trading_system.domains.execution.service import compute_atr_position_size as policy_compute_atr_position_size
 
 
 def test_compute_atr_position_size_available_and_consistent() -> None:
@@ -43,6 +43,7 @@ def test_risk_manager_atr_fallback_uses_parameterized_query(monkeypatch, tmp_pat
         def close(self) -> None:
             self.closed = True
 
+    monkeypatch.setenv("DATA_ROOT", str(tmp_path / "data"))
     conn = _Conn()
     manager = RiskManager(ohlcv_db_path=str(tmp_path / "ohlcv.duckdb"), feature_store_dir=str(tmp_path / "features"))
     monkeypatch.setattr(manager, "_get_conn", lambda: conn)

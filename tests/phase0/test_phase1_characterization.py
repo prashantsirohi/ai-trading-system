@@ -8,11 +8,9 @@ import duckdb
 import pandas as pd
 
 from ai_trading_system.domains.execution import (
-    AutoTrader,
     ExecutionService,
     ExecutionStore,
     PaperExecutionAdapter,
-    PortfolioManager,
 )
 from ai_trading_system.domains.execution.models import OrderIntent
 from ai_trading_system.domains.ranking.input_loader import RankerInputLoader
@@ -253,68 +251,46 @@ class _FixedRiskManager:
         }
 
 
-def test_aud_004_batch_orders_cannot_exceed_portfolio_heat(tmp_path: Path) -> None:
-    store = ExecutionStore(tmp_path)
-    service = ExecutionService(
-        store,
-        PaperExecutionAdapter(slippage_bps=0),
-        risk_manager=_FixedRiskManager(),
-    )
-    portfolio = PortfolioManager(store)
-    ranked = pd.DataFrame(
-        [
-            {
-                "symbol_id": "AAA",
-                "exchange": "NSE",
-                "close": 100.0,
-                "composite_score": 92.0,
-                "atr_14": 5.0,
-            },
-            {
-                "symbol_id": "BBB",
-                "exchange": "NSE",
-                "close": 100.0,
-                "composite_score": 91.0,
-                "atr_14": 5.0,
-            },
-        ]
-    )
+def test_aud_004_batch_orders_cannot_exceed_portfolio_heat() -> None:
+    from dataclasses import replace
+    from datetime import date
 
-    result = AutoTrader(service, portfolio).run(
-        ranked_df=ranked,
-        strategy_mode="technical",
-        target_position_count=2,
-        buy_quantity=10,
-        capital=1_000.0,
-        heat_gate_threshold=0.15,
+    from ai_trading_system.domains.execution.paper_engine import Bar, Book, step
+    from ai_trading_system.domains.risk import load_profile
+    from ai_trading_system.domains.risk.adapters import candidate_from_row, market_from_row
+
+    base_cfg = load_profile("core_v1", strict=True)
+    cfg = replace(
+        base_cfg,
+        sizing=replace(base_cfg.sizing, risk_per_trade_pct=1.0, max_position_pct=100.0),
+        constraints=replace(
+            base_cfg.constraints,
+            max_concurrent_positions=5,
+            max_stock_weight_pct=100.0,
+            max_sector_exposure_pct=100.0,
+            max_gross_exposure_pct=100.0,
+            max_portfolio_heat_pct=1.5,
+        ),
     )
-    accepted_buys = [
-        item
-        for item in result["executions"]
-        if item["action"]["action"] == "BUY"
-        and item["result"].get("status") not in {"REJECTED", "SUPPRESSED", "ERROR"}
+    d1, d2 = date(2026, 6, 1), date(2026, 6, 2)
+    rows = [
+        {"symbol_id": "AAA", "exchange": "NSE", "rank_position": 1, "close": 100.0,
+         "composite_score": 92.0, "is_stage2_uptrend": True, "sector_name": "IT", "atr_14": 4.0, "sma_200": 90.0},
+        {"symbol_id": "BBB", "exchange": "NSE", "rank_position": 2, "close": 100.0,
+         "composite_score": 91.0, "is_stage2_uptrend": True, "sector_name": "FIN", "atr_14": 4.0, "sma_200": 90.0},
     ]
-    rejected_buy = next(
-        item
-        for item in result["executions"]
-        if item["action"]["action"] == "BUY"
-        and item["result"].get("status") == "SUPPRESSED"
-    )
-    heat_ok, _ = portfolio.check_heat_gate(
-        portfolio.open_positions(),
-        capital=1_000.0,
-        threshold=0.15,
-    )
+    bars = {r["symbol_id"]: Bar(100.0, 101.0, 99.0, 100.0) for r in rows}
+    cands = [candidate_from_row(r) for r in rows]
+    mkts = {r["symbol_id"]: market_from_row(r, as_of=d1) for r in rows}
+    exit_ranks = {"AAA": 1, "BBB": 2}
 
-    assert len(accepted_buys) == 1
-    assert rejected_buy["result"]["reason"] == "heat_gate_exceeded"
-    assert rejected_buy["result"]["reason_code"] == "PORTFOLIO_HEAT_LIMIT"
-    assert rejected_buy["result"]["open_risk"] == 0.1
-    assert rejected_buy["result"]["candidate_risk"] == 0.1
-    assert rejected_buy["result"]["projected_risk"] == 0.2
-    assert len(store.list_orders()) == 1
-    assert len(store.list_fills()) == 1
-    assert heat_ok is True
+    res1 = step(Book.new(1_000_000.0), d1, bars, cands, exit_ranks, mkts, cfg)
+    assert [o.symbol for o in res1.new_pending if o.side == "BUY"] == ["AAA"]
+    assert len(res1.new_pending) == 1
+
+    res2 = step(res1.book, d2, bars, cands, exit_ranks, mkts, cfg)
+    assert res2.heat <= 1.5 + 1e-9
+    assert len(res2.book.positions) == 1
 
 
 def test_aud_005_repeated_submission_creates_one_order_and_fill(tmp_path: Path) -> None:

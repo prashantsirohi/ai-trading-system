@@ -335,49 +335,50 @@ def test_orchestrator_auto_injects_fundamentals_when_snapshot_exists(tmp_path: P
     orchestrator = PipelineOrchestrator(tmp_path, allow_control_plane_migrations=True)
     scores_path = tmp_path / "data" / "fundamentals" / "fundamental_scores_latest.csv"
 
-    assert orchestrator._normalize_stage_names(None) == [
+    core_head = [
         "ingest",
-        *FEATURE_SUBSTAGES,
+        "features_technical",
+        "features_sector_rs",
+        "features_phase1",
+        "features_snapshot",
         "rank",
+        "execute",
+        "publish",
+        "features_valuation",
+        "features_stock_valuation_bands",
+        "features_sector_earnings",
+    ]
+    assert orchestrator._normalize_stage_names(None) == [
+        *core_head,
         "investigator",
         "candidates",
         "candidate_tracker",
         "events",
-        "execute",
         "insight",
         "narrative",
-        "publish",
         "perf_tracker",
     ]
     _scores(scores_path)
     assert orchestrator._normalize_stage_names(None) == [
-        "ingest",
-        *FEATURE_SUBSTAGES,
-        "rank",
+        *core_head,
         "investigator",
         "fundamentals",
         "candidates",
         "candidate_tracker",
         "events",
-        "execute",
         "insight",
         "narrative",
-        "publish",
         "perf_tracker",
     ]
     assert orchestrator._normalize_stage_names(None, enable_fundamentals=True) == [
-        "ingest",
-        *FEATURE_SUBSTAGES,
-        "rank",
+        *core_head,
         "investigator",
         "fundamentals",
         "candidates",
         "candidate_tracker",
         "events",
-        "execute",
         "insight",
         "narrative",
-        "publish",
         "perf_tracker",
     ]
     assert orchestrator._normalize_stage_names(["rank", "fundamentals"]) == ["rank", "fundamentals"]

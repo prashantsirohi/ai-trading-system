@@ -40,7 +40,7 @@ The 10 subdomains under `src/ai_trading_system/domains/`:
 | `fundamentals/` | Screener.in importer + scoring + enrich-rank | [fundamentals_domain](../domains/fundamentals_domain.md) |
 | `catalysts/` | Corporate action collector | [catalyst_intelligence_domain](../domains/catalyst_intelligence_domain.md) |
 | `events/` | Event packet builder, LLM router, noise filter, enrichment | [catalyst_intelligence_domain](../domains/catalyst_intelligence_domain.md) |
-| `execution/` | Paper/Dhan adapters, autotrader, portfolio mgr, store, policies | [execution_domain](../domains/execution_domain.md) |
+| `execution/` | Paper engine/book (`core_v1`), store, portfolio helper, dry-run broker scaffold | [execution_domain](../domains/execution_domain.md) |
 | `publish/` | Multi-channel delivery (Telegram, Google Sheets, QuantStats, PDF, etc.) | [publishing_domain](../domains/publishing_domain.md) |
 | `risk/` | Risk profile loader, guardrails | [execution_domain](../domains/execution_domain.md) |
 | `strategy/` | Strategy rule packs, bounds, compiler | [execution_domain](../domains/execution_domain.md) |

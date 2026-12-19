@@ -16,7 +16,8 @@ from typing import Iterable
 
 @dataclass(frozen=True)
 class ReviewPolicy:
-    version: str = "stage-universe-review-v1"
+    version: str = "stage-universe-review-v2"
+    max_review_rows: int = 15
     min_history_bars: int = 180
     min_close: float = 20.0
     min_liquidity_percentile: float = 0.20
@@ -167,6 +168,7 @@ class SetupEvidence:
 class RankEvidence:
     stamp: EvidenceStamp
     score: float | None
+    position: int | None = None
 
 
 @dataclass(frozen=True)
@@ -205,10 +207,14 @@ class ReviewDecision:
     pattern: LaneDecision
     fundamental: LaneDecision
     rank_score: float | None
+    rank_position: int | None
     position_attention_required: bool
     reasons: tuple[str, ...]
     policy_version: str = POLICY.version
     policy_hash: str = POLICY.content_hash
+
+
+REVIEW_READINESS_GROUPS = {"SETUP_REVIEW": 0, "DEVELOPING_WATCH": 1, "DEFER": 2}
 
 
 def _number(value: object) -> bool:
@@ -433,12 +439,14 @@ def evaluate_review(row: ReviewInput) -> ReviewDecision:
     elif universe == "ELIGIBLE":
         reasons.append("NO_QUALIFYING_LANE")
     score = None
+    position = None
     if row.rank is not None:
         issue = _stamp_issue(row, row.rank.stamp)
         if issue or not _number(row.rank.score):
             reasons.append(f"RANK_{issue or 'INVALID_SCORE'}")
         else:
             score = float(row.rank.score)
+            position = row.rank.position
     else:
         reasons.append("RANK_MISSING")
     return ReviewDecision(
@@ -455,6 +463,7 @@ def evaluate_review(row: ReviewInput) -> ReviewDecision:
         p,
         f,
         score,
+        position,
         row.has_open_position,
         tuple(reasons),
     )
@@ -465,6 +474,8 @@ def ordered_review_list(rows: Iterable[ReviewInput]) -> tuple[ReviewDecision, ..
 
     Qualified evidence exceptions remain auditable via evaluate_review, but have
     no ordinal review priority. There is no outside-universe top-N backfill.
+    The list is capped at POLICY.max_review_rows after ordering; callers compare
+    against REVIEW_READINESS_GROUPS to count what the cap dropped.
     """
     inputs = tuple(rows)
     if len({row.decision_at for row in inputs}) > 1:
@@ -475,16 +486,14 @@ def ordered_review_list(rows: Iterable[ReviewInput]) -> tuple[ReviewDecision, ..
         raise ValueError("Duplicate listing in review input")
     if len({d.session for d in decisions}) > 1:
         raise ValueError("Cannot order mixed review sessions")
-    groups = {"SETUP_REVIEW": 0, "DEVELOPING_WATCH": 1, "DEFER": 2}
-    return tuple(
-        sorted(
-            (d for d in decisions if d.selected and d.readiness in groups),
-            key=lambda d: (
-                groups[d.readiness],
-                d.rank_score is None,
-                -(d.rank_score or 0.0),
-                d.exchange,
-                d.symbol,
-            ),
-        )
+    ordered = sorted(
+        (d for d in decisions if d.selected and d.readiness in REVIEW_READINESS_GROUPS),
+        key=lambda d: (
+            REVIEW_READINESS_GROUPS[d.readiness],
+            d.rank_position is None,
+            d.rank_position or 0,
+            d.exchange,
+            d.symbol,
+        ),
     )
+    return tuple(ordered[: POLICY.max_review_rows])

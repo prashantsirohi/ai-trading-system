@@ -10,7 +10,6 @@ from ai_trading_system.domains.execution.adapters import (
     ExecutionAdapter,
     PaperExecutionAdapter,
 )
-from ai_trading_system.domains.execution.autotrader import AutoTrader
 from ai_trading_system.domains.execution.portfolio import (
     PortfolioManager,
     closed_trade_ref,
@@ -77,7 +76,6 @@ __all__ = [
     "DhanExecutor",
     "DhanExecutionAdapter",
     "ExecutionAdapter",
-    "AutoTrader",
     "ExecutionService",
     "ExecutionStore",
     "PortfolioManager",

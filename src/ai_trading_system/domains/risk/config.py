@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -28,6 +28,7 @@ class EntryConfig:
     min_return_50_pct: float | None = None
     max_drawdown_from_recent_high_pct: float | None = None
     max_below_ema20_days_20: int | None = None
+    max_entry_rank: int | None = None  # None = any rank >= 1 may enter
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,8 @@ class ConstraintsConfig:
     max_concurrent_positions: int = 8
     max_stock_weight_pct: float = 12.0
     max_sector_exposure_pct: float = 30.0
+    max_gross_exposure_pct: float | None = None
+    max_portfolio_heat_pct: float | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +79,7 @@ class RiskPolicyConfig:
     exit: ExitConfig = field(default_factory=ExitConfig)
     sizing: SizingConfig = field(default_factory=SizingConfig)
     constraints: ConstraintsConfig = field(default_factory=ConstraintsConfig)
+    cost_bps_per_side: float = 0.0
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "RiskPolicyConfig":
@@ -92,7 +96,31 @@ class RiskPolicyConfig:
             exit=_coerce(ExitConfig, payload.get("exit")),
             sizing=_coerce(SizingConfig, payload.get("sizing")),
             constraints=_coerce(ConstraintsConfig, payload.get("constraints")),
+            cost_bps_per_side=float(payload.get("cost_bps_per_side") or 0.0),
         )
+
+
+def apply_regime_limits(base: RiskPolicyConfig, profile: Any) -> RiskPolicyConfig:
+    """Overlay a regime profile's limits on ``base``. Does not touch the stop.
+
+    Units: ``profile.risk_per_trade_pct`` is already percent (0.40 = 0.40%), like
+    ``sizing.risk_per_trade_pct``; the exposure/weight fields are fractions.
+    """
+    weight_pct = profile.max_single_stock_weight * 100.0
+    sizing = replace(base.sizing, max_position_pct=weight_pct)
+    if profile.risk_per_trade_pct is not None:
+        sizing = replace(sizing, risk_per_trade_pct=profile.risk_per_trade_pct)
+    return replace(
+        base,
+        constraints=replace(
+            base.constraints,
+            max_concurrent_positions=profile.max_positions,
+            max_stock_weight_pct=weight_pct,
+            max_sector_exposure_pct=profile.max_sector_exposure * 100.0,
+            max_gross_exposure_pct=profile.max_exposure * 100.0,
+        ),
+        sizing=sizing,
+    )
 
 
 _PROFILE_DIR_CANDIDATES = (

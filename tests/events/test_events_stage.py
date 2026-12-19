@@ -226,14 +226,12 @@ def test_stage_tolerates_market_intel_outage(tmp_path):
 
 
 def test_stage_in_orchestrator_pipeline_order():
-    """Regression: EventsStage must be registered between rank and execute."""
+    """Regression: EventsStage is registered as a research stage, after core publish."""
     from ai_trading_system.pipeline import orchestrator
 
-    assert "events" in orchestrator.PIPELINE_ORDER
-    rank_idx = orchestrator.PIPELINE_ORDER.index("rank")
-    events_idx = orchestrator.PIPELINE_ORDER.index("events")
-    execute_idx = orchestrator.PIPELINE_ORDER.index("execute")
-    assert rank_idx < events_idx < execute_idx
+    assert "events" in orchestrator.RESEARCH_STAGES
+    order = orchestrator.PIPELINE_ORDER
+    assert order.index("rank") < order.index("execute") < order.index("publish") < order.index("events")
 
 
 def test_orchestrator_cli_default_includes_events():

@@ -81,7 +81,6 @@ def test_daily_pipeline_defaults_validation_date_to_yesterday(monkeypatch):
     assert captured["params"]["breakout_engine"] == "v2"
     assert captured["params"]["breakout_symbol_near_high_max_pct"] == 15.0
     assert captured["params"]["breakout_symbol_trend_gate_enabled"] is True
-    assert captured["params"]["execution_breakout_linkage"] == "off"
 
 
 def test_daily_pipeline_defaults_validation_date_to_today_after_cutoff(monkeypatch):
@@ -138,7 +137,6 @@ def test_daily_pipeline_keeps_explicit_validation_date(monkeypatch):
     assert captured["params"]["breakout_engine"] == "v2"
     assert captured["params"]["breakout_symbol_near_high_max_pct"] == 15.0
     assert captured["params"]["breakout_symbol_trend_gate_enabled"] is True
-    assert captured["params"]["execution_breakout_linkage"] == "off"
 
 
 def test_daily_pipeline_reuses_existing_completed_run_and_skips(monkeypatch):

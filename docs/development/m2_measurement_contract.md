@@ -71,7 +71,7 @@ The comparison was frozen before inspecting comparative outcomes. It asks whethe
 
 | Design field | Frozen rule |
 |---|---|
-| Primary population | NSE listings selected by `stage-universe-review-v1` and the current final-review adapter/policy snapshot. BSE remains excluded until an approved calendar exists |
+| Primary population | NSE listings on the final review list under `stage-universe-review-v2` and `final-review-adapter-v3` (the current policy snapshot). BSE remains excluded until an approved calendar exists |
 | Control | The completed/promoted `rank.ranked_signals` artifact captured at the same cutoff and policy snapshot. Report a second comparison inside the common eligible Stage 2/late Stage 1 universe to separate universe filtering from ordering. The broader Sheets/Telegram display population is workload evidence under M3, not the economic control |
 | Primary anchor | Exact next NSE reference-session open after the decision session, with the existing 5 bps entry slippage. A missing exact open remains insufficient data; no later-bar substitution |
 | Primary horizon and outcome | 20th NSE reference-session close; benchmark-relative return versus NIFTY_50 is primary. Raw return, MFE, MAE, 5-session and 10-session outcomes are secondary |
@@ -84,6 +84,16 @@ The comparison was frozen before inspecting comparative outcomes. It asks whethe
 | Stratification | Preserve policy snapshot, sector, regime, lane combination, rank availability, non-selection reason, and missingness. P+F, P-only, and F-only remain mutually exclusive cohorts; lane marginals are secondary |
 | Stopping rule | First month-end after all minimum-evidence conditions and 20-session maturation are satisfied. If they are not satisfied after 120 anchor sessions, report insufficient evidence and review the design without tuning thresholds to observed returns |
 | Source audit | Point-in-time availability, corporate-action basis, quarantine state, exact calendar coverage, and artifact hashes must pass before a sample is accepted |
+
+### Population change under `stage-universe-review-v2` / `final-review-adapter-v3`
+
+Three changes alter who is in the primary population, so the frozen comparison restarts under the new labels:
+
+- **Quarantine cutoff fix.** The `MARKET_VERSION_AFTER_CUTOFF` check on quarantine `created_at`/`resolved_at` is now limited to the same symbol and `trade_date` window as the unresolved-quarantine check. A late-resolved row for another symbol or older than the 220-bar metric window no longer blocks a listing.
+- **15-row cap.** The final review list is cut to `max_review_rows = 15` after ordering. Names beyond the cap stay in `final_review_universe` (still `selected`, `review_priority` empty) and are counted in the summary's `truncated_rows`. They are not part of the primary population. `selected_rows` can therefore exceed `ordered_rows`.
+- **Order.** Within a readiness group the list is ordered by `rank_position` (1..N in the final `ranked_universe` row order, missing last), then exchange and symbol. `rank_score` is not an ordering key: top names tie at 100.
+
+Counting restarts from zero under the new labels. The 39 earlier anchor sessions are archived and were **not** compared; they do not count toward the 60-anchor-session minimum. Replays dated before the one-time quarantine reconcile must use the pre-reconcile quarantine backup: the reconcile stamped `resolved_at` after the cutoff, so the current table would put those rows after the decision cutoff.
 
 The primary acceptance result requires the improvement threshold and every guardrail. Failure to meet a minimum or source requirement yields `INSUFFICIENT_EVIDENCE`; it does not become a negative return or authorize a threshold change. Secondary horizons and cohorts explain the result but cannot override the primary decision.
 

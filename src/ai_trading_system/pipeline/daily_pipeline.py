@@ -330,7 +330,6 @@ def main(
     breakout_qualified_min_score: int = 3,
     breakout_symbol_near_high_max_pct: float = 15.0,
     breakout_symbol_trend_gate_enabled: bool = True,
-    execution_breakout_linkage: str = "off",
     watchlist_enabled: bool = True,
     watchlist_llm_enabled: bool = False,
     watchlist_top_n: int = 15,
@@ -459,7 +458,6 @@ def main(
             "breakout_qualified_min_score": breakout_qualified_min_score,
             "breakout_symbol_near_high_max_pct": breakout_symbol_near_high_max_pct,
             "breakout_symbol_trend_gate_enabled": breakout_symbol_trend_gate_enabled,
-            "execution_breakout_linkage": execution_breakout_linkage,
             "watchlist_enabled": watchlist_enabled,
             "watchlist_llm_enabled": watchlist_llm_enabled,
             "watchlist_top_n": watchlist_top_n,
@@ -685,12 +683,6 @@ if __name__ == "__main__":
         help="Disable symbol-level trend tier gate for breakout states.",
     )
     parser.add_argument(
-        "--execution-breakout-linkage",
-        choices=["off", "soft_gate"],
-        default="off",
-        help="Execution linkage mode for breakout signals.",
-    )
-    parser.add_argument(
         "--disable-watchlist",
         action="store_true",
         help="Disable rank-stage watchlist candidate sidecar.",
@@ -782,7 +774,6 @@ if __name__ == "__main__":
         breakout_qualified_min_score=args.breakout_qualified_min_score,
         breakout_symbol_near_high_max_pct=args.breakout_symbol_near_high_max_pct,
         breakout_symbol_trend_gate_enabled=not args.disable_breakout_symbol_trend_gate,
-        execution_breakout_linkage=args.execution_breakout_linkage,
         watchlist_enabled=not args.disable_watchlist,
         watchlist_llm_enabled=args.watchlist_llm_enabled,
         watchlist_top_n=args.watchlist_top_n,

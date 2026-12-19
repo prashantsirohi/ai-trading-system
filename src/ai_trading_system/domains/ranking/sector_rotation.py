@@ -9,6 +9,19 @@ import pandas as pd
 from ai_trading_system.analytics.sector_rotation import SectorRotationResult, compute_sector_rotation
 
 
+# The history/index CSVs reach back to 2006. Their readers (dashboard rotation view,
+# weekly PDF, latest-per-industry summaries) look back at most 120 sessions, so keep
+# the last 260 sessions (one trading year).
+ROTATION_HISTORY_SESSIONS = 260
+
+
+def _last_sessions(history: pd.DataFrame) -> pd.DataFrame:
+    if history is None or history.empty or "date" not in history.columns:
+        return history
+    keep = sorted(history["date"].dropna().unique())[-ROTATION_HISTORY_SESSIONS:]
+    return history.loc[history["date"].isin(keep)]
+
+
 def run_sector_rotation(
     *,
     ohlcv_db_path: str | Path,
@@ -37,13 +50,13 @@ def run_sector_rotation(
         )
     frames = {
         "sector_rotation": result.sector_rotation,
-        "sector_rotation_history": result.sector_rotation_history,
+        "sector_rotation_history": _last_sessions(result.sector_rotation_history),
         "industry_rotation": result.industry_rotation,
-        "industry_rotation_history": result.industry_rotation_history,
+        "industry_rotation_history": _last_sessions(result.industry_rotation_history),
         "stock_rotation": result.stock_rotation,
         "accumulation_distribution": result.accumulation_distribution,
-        "rotation_indices": result.rotation_indices,
-        "sector_custom_indices": result.sector_custom_indices,
+        "rotation_indices": _last_sessions(result.rotation_indices),
+        "sector_custom_indices": _last_sessions(result.sector_custom_indices),
         "__sector_rotation_payload__": result.payload,
     }
     for frame in frames.values():

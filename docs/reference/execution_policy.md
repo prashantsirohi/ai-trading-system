@@ -2,26 +2,26 @@
 
 - **Purpose:** Describe how the execute stage turns ranked signals into orders, which risk gates run, and where the paper / live boundary sits.
 - **Audience:** Operator, developer.
-- **Last verified:** 2026-09-12
-- **Source of truth:** `src/ai_trading_system/domains/execution/`, `src/ai_trading_system/domains/risk/`, `config/risk_profiles/`.
+- **Last verified:** 2026-12-19
+- **Source of truth:** `src/ai_trading_system/domains/execution/paper_engine.py`, `src/ai_trading_system/domains/execution/paper_book.py`, `src/ai_trading_system/domains/risk/`, `config/risk_profiles/core_v1.yaml`.
 
-> **Disclaimer — live trading is NOT verified.** Paper trading is the only execution path that has been smoke-tested end-to-end. The live Dhan adapter is disabled at the adapter level: `src/ai_trading_system/domains/execution/adapters/dhan.py:63-65` raises `RuntimeError("Live Dhan execution is intentionally disabled...")` unless the adapter is constructed with `dry_run=True`. Production guardrails for live execution (margin checks, kill-switch, broker error handling, sandbox parity) have not been audited. **Do not enable live execution from these docs.**
+> **Disclaimer — live trading is NOT verified.** Paper trading is the only execution path wired into the pipeline. `ExecuteStage` and `paper_book.py` do not import broker adapters. `DhanExecutionAdapter` remains a dry-run scaffold that raises `RuntimeError` unless `dry_run=True`.
 
 ---
 
 ## 1. Action generation
 
-Entry-point: `AutoTrader.run(...)` in `src/ai_trading_system/domains/execution/autotrader.py:28`.
+Entry-point: `paper_book.advance_book(...)` calling the pure `paper_engine.step(...)` shared with `EngineBacktestRunner`.
 
-Per cycle, the autotrader:
+Per session:
 
-1. Loads `positions_before` from `PortfolioManager.open_positions()` (`portfolio.py:80`), which derives current long positions by replaying the fills ledger.
-2. Computes the heat gate via `PortfolioManager.check_heat_gate(...)` (`portfolio.py:129`) using either the actual ACTIVE stop or a fallback 10% risk estimate per position.
-3. For each open position, calls `service.check_stop_triggered(...)`. If a stop fires, a forced `SELL` `TradeAction` with `reason="stop_triggered:..."` is prepended (`autotrader.py:83-95`).
-4. Calls `build_trade_actions(...)` (`policies.py:50`). Behavior splits in two:
-   - **With `risk_config`** (operator passed `RISK_PROFILE`): the shared `TradingRuleEngine` produces exits then entries. Engine entry point: `rule_engine.py::TradingRuleEngine.generate_order_intents` (`rule_engine.py:61`).
-   - **Without `risk_config`** (legacy default): top-N diff vs. current positions, optionally constrained by the ML-overlay probability `ml_<horizon>d_prob >= ml_confirm_threshold` (`policies.py:165-214`). Supported `strategy_mode` values: `technical`, `ml`, `hybrid_confirm`, `hybrid_overlay` (`policies.py:24-29`).
-5. Routes each action to the execution service. `BUY` orders go through `service.execute_signal(...)`; `SELL` orders go through `service.submit_order(OrderIntent(..., side="SELL"))` (`autotrader.py:261-298`).
+1. Apply split adjustments from `adjustment_factor` ratios across consecutive trusted sessions.
+2. **Open:** fill pending `SELL` orders (crediting cash), then fill pending `BUY` orders in rank order (cancelling on missing bar or `gap_below_stop`, trimming quantity if fill limits would be breached).
+3. **Intraday:** if `low <= stop_price`, fill a resting `hard_stop` at `min(open, stop_price)` minus costs.
+4. **Close:** increment `bars_held` and rank/score streaks, then call `TradingRuleEngine.generate_order_intents` (`domains/risk/rule_engine.py:61`) to queue next-session `PENDING` orders. Pending buys are included in the held-name lookup so entry-day close exits run even if the symbol drops off `ranked_signals`.
+5. **Mark to market:** compute equity = cash + market value, and drawdown against the `core_v1` book's all-time peak.
+
+Legacy `autotrader.py`, `policies.py`, `candidate_builder.py`, `entry_policy.py`, `exit_policy.py`, ML/hybrid execution modes, breakout linkage, and `RISK_PROFILE` selection have been removed.
 
 ### Exit priority (engine mode)
 

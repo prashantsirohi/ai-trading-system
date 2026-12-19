@@ -140,16 +140,22 @@ def test_orchestrator_smoke_runs_all_stages_and_registers_artifacts(tmp_path: Pa
     assert result["status"] in ("completed", "completed_with_dq_relaxations")
     assert [row["stage_name"] for row in result["stages"]] == [
         "ingest",
-        *FEATURE_SUBSTAGES,
+        "features_technical",
+        "features_sector_rs",
+        "features_phase1",
+        "features_snapshot",
         "rank",
+        "execute",
+        "publish",
+        "features_valuation",
+        "features_stock_valuation_bands",
+        "features_sector_earnings",
         "investigator",
         "candidates",
         "candidate_tracker",
         "events",
-        "execute",
         "insight",
         "narrative",
-        "publish",
         "perf_tracker",
     ]
     assert all(row["status"] == "completed" for row in result["stages"])

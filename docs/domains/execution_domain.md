@@ -1,67 +1,69 @@
 # Execution Domain
 
-- **Purpose:** Convert candidates into orders and fills, persist execution state, and enforce risk policies. Paper trading is the default and only verified path.
+- **Purpose:** Advance the `core_v1` paper-trading book using one rule engine shared with backtesting, persist ledger state, and enforce risk limits.
 - **Audience:** Developer, operator.
-- **Last verified:** 2026-05-16
+- **Last verified:** 2026-12-19
 - **Source of truth:** [`src/ai_trading_system/domains/execution/`](../../src/ai_trading_system/domains/execution/), [`src/ai_trading_system/domains/risk/`](../../src/ai_trading_system/domains/risk/), [`src/ai_trading_system/pipeline/stages/execute.py`](../../src/ai_trading_system/pipeline/stages/execute.py)
 
 ---
 
 ## Live-trading disclaimer
 
-**Paper trading is the only verified execution path.** The `DhanExecutionAdapter` scaffold exists at [`adapters/dhan.py`](../../src/ai_trading_system/domains/execution/adapters/dhan.py) but `place_order` raises `RuntimeError` unless `dry_run=True` ([`dhan.py:62-65`](../../src/ai_trading_system/domains/execution/adapters/dhan.py)). The stage wrapper hardcodes `PaperExecutionAdapter` ([`execute.py:187`](../../src/ai_trading_system/pipeline/stages/execute.py)). Live trading guardrails (broker reconciliation, kill-switch, position caps enforced against broker state) have **not been audited**. Do not enable live execution without a separate hardening pass.
+**Paper trading is the only verified and reachable execution path.** `ExecuteStage` and `paper_book.py` do not import broker adapters. `DhanExecutionAdapter` remains an unreachable dry-run scaffold.
 
 ## Responsibility
 
-Decide what to trade and at what size, persist the decisions and any (paper) fills, and surface portfolio state. Risk gates run **before** adapter dispatch.
+Maintain the `core_v1` paper book with next-open fills, same-day resting stops, split adjustments, cumulative peak drawdown, and `book_id` isolation. Risk limits run at both signal generation and open fill time.
 
 ## Package / module ownership
 
 | Module | Role |
 |---|---|
-| `service.py::ExecutionService` | Top-level orchestrator. |
-| `autotrader.py` | Entry/exit signal evaluation, order generation. |
-| `policies.py` | Risk gate logic (sizing, position limits, heat). |
-| `models.py` | Pydantic Order, Fill classes. Order type currently hardcoded MARKET + INTRADAY. |
-| `store.py::ExecutionStore` | Reads/writes `execution_order` + `execution_fill` tables. |
-| `portfolio.py::PortfolioManager` | In-memory position tracking. |
-| `adapters/paper.py::PaperExecutionAdapter` | Mock fills with slippage_bps; default. |
-| `adapters/dhan.py::DhanExecutionAdapter` | Live broker scaffold — raises unless `dry_run=True`. |
-| `domains/risk/` | Risk profile loader, guardrails. |
+| `paper_engine.py` | Pure, in-memory session step shared by daily paper runs and `EngineBacktestRunner`. |
+| `paper_book.py` | Daily `core_v1` runner: loads market/rank inputs, runs `step`, performs one-time legacy cutover, persists state. |
+| `store.py::ExecutionStore` | DuckDB persistence (`execution_order`, `execution_fill`, `execution_position_stop`, `execution_drawdown`, `paper_book_session`) and `execution_batch_lock`. |
+| `service.py::ExecutionService` | Retained idempotent order/stop helper and `compute_atr_position_size` (not imported by `ExecuteStage`). |
+| `portfolio.py::PortfolioManager` | Fill-derived position state helper. |
+| `models.py` | `OrderRecord`, `FillRecord`, `OrderIntent`, `TradeAction` dataclasses. |
+| `adapters/paper.py::PaperExecutionAdapter` | Retained adapter for service tests. |
+| `adapters/dhan.py::DhanExecutionAdapter` | Dry-run broker scaffold — raises unless `dry_run=True`. |
+| `domains/risk/` | `TradingRuleEngine`, risk profile loader, entry/exit/stop/sizing policies, and portfolio constraints. |
 
 ## Public contracts
 
-Stage artifacts under `data/pipeline_runs/<run_id>/execute/attempt_<n>/`:
+Stage artifacts under `$DATA_ROOT/pipeline_runs/<run_id>/execute/attempt_<n>/`:
 
 | Artifact | Purpose |
 |---|---|
-| `trade_actions.csv` | Proposed orders (side, qty, price, reason) |
-| `executed_orders.csv` | Confirmed/rejected orders |
-| `fills.csv` | Executed fills with timestamps |
+| `trade_actions.csv` | New pending orders generated at close |
+| `executed_orders.csv` | Filled orders for the session |
+| `executed_fills.csv` | Session fills (including splits and cutover closes) |
+| `execution_decisions.csv` | Enter/skip/exit decision audit rows |
+| `positions.csv` | Open positions after mark-to-market |
+| `paper_book.json` | Book summary for `00_Today` and Telegram |
+| `execute_summary.json` | Stage metadata and entry gate status |
 
-**DuckDB writes:** `execution_order`, `execution_fill`, `execution_trade_note`, `execution_position_stop`, plus drawdown snapshots in `data/execution.duckdb` (default in [`store.py:29`](../../src/ai_trading_system/domains/execution/store.py)). The Phase 0 truth map incorrectly claimed these lived in `control_plane.duckdb` — code disagrees and was corrected in Phase 6.
+**DuckDB writes:** `execution_order`, `execution_fill`, `execution_trade_note`, `execution_position_stop`, `execution_drawdown`, `paper_book_session` in domain-scoped `execution.duckdb`.
 
 ## Storage ownership
 
-- All `execution_*` tables in `data/execution.duckdb` — sole writer.
+- All tables in domain-scoped `execution.duckdb` — sole writer.
 - Execute stage artifacts.
 
 ## Dependencies
 
-- Reads candidates + rank artifacts from prior stages.
-- Reads risk profiles from `config/risk_profiles/` (`RISK_PROFILE` env var selects).
+- Reads rank artifacts (`ranked_signals`, `ranked_universe`, `dashboard_payload`), OHLCV/quarantine/benchmark tables, and optional feature-store parquets.
+- Reads `config/risk_profiles/core_v1.yaml` and active regime profile limits.
 
 ## Extension points
 
-- New adapter: subclass the adapter interface, gate it behind a feature flag.
-- New risk rule: add to `policies.py` or `domains/risk/`.
-- New order type: extend `models.py` (currently hardcoded MARKET + INTRADAY).
+- New risk rule: update `domains/risk/` and add a new risk profile YAML under `config/risk_profiles/`.
+- Engine changes must preserve parity between `paper_book.advance_book` and `EngineBacktestRunner` (guarded by `tests/integration/test_backtest_paper_parity.py`).
 
 ## Known gaps
 
-- Live broker integration not production-ready (see disclaimer above).
-- Order type fixity (MARKET+INTRADAY).
-- Stop-loss / trailing-stop implementation status: **Current code status: unknown — verify before relying on this.**
+- Live broker integration is disabled and not production-certified.
+- Backtest and paper parity covers `core_v1`; older backtest baselines before `paper-engine-v1` are not comparable due to next-open fills.
 
 ## See also
 

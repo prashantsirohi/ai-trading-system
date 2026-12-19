@@ -55,6 +55,7 @@ def _build_synthetic_universe(seed: int = 42) -> dict[date, pd.DataFrame]:
                 "close": close,
                 "composite_score": 80.0 - rank_idx * 5.0,
                 "eligible_rank": rank_idx,
+                "rank_position": rank_idx,
                 "is_stage2_uptrend": True,
                 "sector_name": sector,
                 "sector_strength_score": 0.7,

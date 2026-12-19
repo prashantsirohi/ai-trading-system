@@ -10,8 +10,25 @@ from typing import Any, Dict, Optional
 
 from ai_trading_system.domains.execution.adapters.base import ExecutionAdapter
 from ai_trading_system.domains.execution.models import OrderIntent
-from ai_trading_system.domains.execution.policies import compute_atr_position_size
 from ai_trading_system.domains.execution.store import ExecutionStore
+
+
+def compute_atr_position_size(
+    capital: float,
+    risk_per_trade: float,
+    entry_price: float,
+    atr: float,
+    atr_multiple: float = 2.0,
+) -> int:
+    """Compute ATR risk-based position size."""
+    if capital <= 0 or entry_price <= 0 or atr <= 0:
+        return 0
+    risk_amount = float(capital) * float(risk_per_trade)
+    stop_distance = float(atr) * float(atr_multiple)
+    if stop_distance <= 0:
+        return 0
+    qty = int(risk_amount / stop_distance)
+    return max(qty, 0)
 
 
 class ExecutionService:
@@ -334,7 +351,7 @@ class ExecutionService:
                 "rank_at_entry": signal.get("rank_at_entry"),
                 "score_at_entry": signal.get("score_at_entry"),
                 "sector": signal.get("sector"),
-                # Streak counters maintained by AutoTrader between ticks.
+                # Streak counters are maintained by the caller between ticks.
                 "rank_above_threshold_streak": int(signal.get("rank_above_threshold_streak") or 0),
                 "score_below_threshold_streak": int(signal.get("score_below_threshold_streak") or 0),
                 "bars_held": int(signal.get("bars_held") or 0),

@@ -2125,13 +2125,10 @@ class RegistryStore:
                 latest[stage_name] = stage_run
         return latest
 
-    def find_latest_resumable_run(
-        self,
-        *,
-        run_date: str,
-        data_domain: str = "operational",
-        canary: bool = False,
-    ) -> str | None:
+    def _session_run_rows(
+        self, *, run_date: str, data_domain: str, canary: bool
+    ) -> List[tuple[str, str, Dict[str, Any]]]:
+        """Newest-first (run_id, status, metadata) of daily runs for one session."""
         with self._reader() as conn:
             rows = conn.execute(
                 """
@@ -2144,7 +2141,7 @@ class RegistryStore:
                 """,
                 [run_date],
             ).fetchall()
-
+        result = []
         for run_id, status, metadata_json in rows:
             metadata = self._loads(metadata_json) or {}
             params = dict(metadata.get("params") or {})
@@ -2152,17 +2149,84 @@ class RegistryStore:
                 continue
             if bool(params.get("canary", False)) != bool(canary):
                 continue
-            pid = metadata.get("orchestrator_pid")
-            if str(status) == "running" and self._pid_alive(pid):
+            result.append((str(run_id), str(status), metadata))
+        return result
+
+    def session_stage_status(self, run_id: str) -> Dict[str, str]:
+        """Core/research completion from the LATEST attempt of each stage record.
+
+        core: completed|failed|incomplete; research: completed|failed|incomplete|not_expected.
+        "skipped" counts as completed. Runs from before the core/research split
+        (no ``expected_research_stages``) count as fully complete when their run
+        status is completed or completed_with_* other than publish errors.
+        """
+        run = self.get_run(run_id)
+        metadata = run.get("metadata") or {}
+        status = str(run.get("status") or "")
+        if "expected_research_stages" not in metadata:
+            if status == "completed" or (
+                status.startswith("completed_with_") and status != "completed_with_publish_errors"
+            ):
+                return {"core": "completed", "research": "completed"}
+            failed = status in {"failed", "completed_with_publish_errors"}
+            return {"core": "failed" if failed else "incomplete", "research": "incomplete"}
+        latest: Dict[str, Dict[str, Any]] = {}
+        for record in self.get_stage_runs(run_id):
+            name = record["stage_name"]
+            if name not in latest or record["attempt_number"] >= latest[name]["attempt_number"]:
+                latest[name] = record
+
+        def _part(names: List[str]) -> str:
+            statuses = [(latest.get(name) or {}).get("status") for name in names]
+            if all(item in {"completed", "skipped"} for item in statuses):
+                return "completed"
+            return "failed" if "failed" in statuses else "incomplete"
+
+        expected_research = list(metadata["expected_research_stages"] or [])
+        return {
+            "core": _part(list(metadata.get("expected_core_stages") or [])),
+            "research": _part(expected_research) if expected_research else "not_expected",
+        }
+
+    def session_runs(
+        self, *, run_date: str, data_domain: str = "operational", canary: bool = False
+    ) -> List[Dict[str, Any]]:
+        """Newest-first runs for a session with their ``session_stage_status``."""
+        return [
+            {"run_id": run_id, "status": status, **self.session_stage_status(run_id)}
+            for run_id, status, _ in self._session_run_rows(
+                run_date=run_date, data_domain=data_domain, canary=canary
+            )
+        ]
+
+    def find_latest_resumable_run(
+        self,
+        *,
+        run_date: str,
+        data_domain: str = "operational",
+        canary: bool = False,
+    ) -> str | None:
+        for run_id, status, metadata in self._session_run_rows(
+            run_date=run_date, data_domain=data_domain, canary=canary
+        ):
+            stage_statuses = self.latest_stage_status_map(run_id)
+            running = status == "running" or any(
+                str(item.get("status") or "") == "running" for item in stage_statuses.values()
+            )
+            if running and self._pid_alive(metadata.get("orchestrator_pid")):
                 continue
-            stage_statuses = self.latest_stage_status_map(str(run_id))
-            if str(status) == "running":
-                return str(run_id)
+            if status == "running":
+                return run_id
             if any(
                 str(item.get("status") or "") in {"running", "interrupted", "failed"}
                 for item in stage_statuses.values()
             ):
-                return str(run_id)
+                return run_id
+            # Core finished but research never started or was cut short.
+            if "expected_research_stages" in metadata:
+                session = self.session_stage_status(run_id)
+                if session["core"] == "completed" and session["research"] == "incomplete":
+                    return run_id
         return None
 
     @staticmethod

@@ -10,7 +10,7 @@
 
 This implements the first code slice of [U1](stage_universe_final_review_plan.md). `evaluate_review` evaluates one normalized listing; `ordered_review_list` orders one session's selected listings. Neither function opens a database, reads a file, registers a policy, emits an artifact, changes rank, transitions a candidate, publishes a message or grants execution eligibility.
 
-`stage-universe-review-v1` is the initial review-only specification. The frozen policy's canonical JSON produces a SHA-256 content hash included in every result. Future semantic changes require a successor version; U2 registers this and the independent adapter policy in the existing policy registry. This is an implementation choice for shadow evaluation, not an accepted economic rule or primary-review cutover.
+`stage-universe-review-v2` is the current review-only specification (v1 was the initial one; v2 adds the 15-row cap and rank-position ordering below). The frozen policy's canonical JSON produces a SHA-256 content hash included in every result. Future semantic changes require a successor version; U2 registers this and the independent adapter policy in the existing policy registry. This is an implementation choice for shadow evaluation, not an accepted economic rule or primary-review cutover.
 
 ## Input obligations
 
@@ -78,7 +78,7 @@ Readiness consumes independent, current technical evidence; it does not read can
 
 U2 must bind trigger, invalidation, extension and blockers to the same chosen setup and as-of context; it must not mix the best price from unrelated signals. A completed no-setup assessment is distinct from a missing signal file. The U2 adapter chooses confirmed before watchlist, then descending priority and pattern score, then signal ID; all setup prices and extension bind to that signal. It currently uses linked pattern signals as the technical setup source, including for F-only listings; other independent setup producers are not integrated.
 
-Order setup review, developing watch, then defer; within each group sort by descending current upstream rank, missing rank last, then exchange/symbol. Do not average lane scores. Duplicate listings, mixed sessions or mixed decision cutoffs raise errors; different exchanges remain separate identities. Qualified evidence exceptions retain `selected=True` in the full per-listing assessment, but have no ordinal priority and are omitted from `ordered_review_list`. U2 must expose them in the exception view and summary. No top-N backfill exists.
+Order setup review, developing watch, then defer; within each group sort by ascending `rank_position` (the 1..N row order of the promoted `ranked_universe`; `rank_score` is not used because top names tie), missing position last, then exchange/symbol. An artifact without a `rank_position` column gives `None`; no position is invented. The ordered list is capped at `ReviewPolicy.max_review_rows` (15) after ordering; the adapter reports the dropped count as `truncated_rows` and capped names keep `review_priority` empty in the universe output. Do not average lane scores. Duplicate listings, mixed sessions or mixed decision cutoffs raise errors; different exchanges remain separate identities. Qualified evidence exceptions retain `selected=True` in the full per-listing assessment, but have no ordinal priority and are omitted from `ordered_review_list`. U2 must expose them in the exception view and summary. No top-N backfill exists beyond that cap.
 
 ## Producer mapping and U2 prerequisites
 
@@ -92,7 +92,7 @@ Order setup review, developing watch, then defer; within each group sort by desc
 | Fundamental classification and daily state | `fundamental_thesis_universe` | Map classification_status, primary_thesis, admission_eligible, admission_blockers_json, statement_basis, source_available_at, source_data_hash and admission_version |
 | Trigger/invalidation | Full pattern signal breakout_level or watchlist_trigger_level and invalidation_price; independently governed technical setup when available | Deterministic setup selection with source binding; normalized assessment alone is insufficient |
 | Extension | Existing source-owned extension_risk / extension_risk_level (Investigator adapter currently consumes these) | Do not require Investigator membership; unavailable extension is unknown. Freeze an additional source contract before deriving a replacement |
-| Rank | Promoted full `ranked_universe` rank context | Exact session, explicit score, full-universe context; no shortlist-only coverage or substitution of Investigator final_score |
+| Rank | Promoted full `ranked_universe` rank context (`composite_score`, `rank_position`) | Exact session, explicit score, full-universe context; no shortlist-only coverage or substitution of Investigator final_score |
 | Position flag | Existing cycle/account/mode-scoped position reconciliation | Preserve the separate position queue and complete ledger denominator |
 
 The orchestrator currently places `opportunities` after `fundamental_discovery`; that remains the proposed U2 artifact owner. The current opportunity stage receives normalized pattern assessments and fundamental projections, but this evaluator additionally requires full signal links, broad rank and market context. Do not wire it to an incomplete convergence row and default the missing fields to pass.

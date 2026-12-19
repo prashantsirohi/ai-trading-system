@@ -919,6 +919,11 @@ class RankOrchestrationService:
         ranked_universe = exclude_pending(ranked_universe, identities=onboarding_pending)
         if onboarding_pending:
             warnings.append(f"Incomplete onboarding excluded: {sorted(onboarding_pending)}")
+        # 1..N in each frame's own final row order (same order decision_history derives).
+        ranked = ranked.copy()
+        ranked_universe = ranked_universe.copy()
+        ranked["rank_position"] = range(1, len(ranked) + 1)
+        ranked_universe["rank_position"] = range(1, len(ranked_universe) + 1)
 
         daily_turnover = compute_factor_turnover(ranked, previous_df)
         weekly_turnover = compute_factor_turnover(ranked, previous_week_df)

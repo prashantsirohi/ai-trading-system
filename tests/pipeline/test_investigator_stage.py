@@ -857,9 +857,9 @@ def test_pipeline_order_places_investigator_after_rank() -> None:
     asserting an adjacency that no longer held.
     """
 
-    start = PIPELINE_ORDER.index("rank")
-    assert PIPELINE_ORDER[start : start + 5] == [
-        "rank",
+    assert PIPELINE_ORDER.index("rank") < PIPELINE_ORDER.index("weekly_stage")
+    start = PIPELINE_ORDER.index("weekly_stage")
+    assert PIPELINE_ORDER[start : start + 4] == [
         "weekly_stage",
         "pattern_lane_scan",
         "scan_router",

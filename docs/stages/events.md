@@ -15,7 +15,7 @@
 
 ## Purpose
 
-`events` sits between `rank` (and `candidates`, depending on `PIPELINE_ORDER`) and `execute`. It produces:
+`events` is a research stage: it runs after `candidates`/`candidate_tracker`, once core (`rank`, `execute`, `publish`) has finished. It produces:
 
 1. A consolidated list of operationally interesting triggers (`events_triggers.csv`).
 2. A market-wide "important events" snapshot for the day (`market_events_snapshot.json`).

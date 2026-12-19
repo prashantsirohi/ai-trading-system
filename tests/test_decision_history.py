@@ -273,3 +273,28 @@ def test_model_deployment_migration_is_repeatable_with_populated_history(tmp_pat
         "stage1",
         "stage1_lifecycle",
     }
+
+
+def test_stored_rank_position_same_with_or_without_rank_position_column(tmp_path: Path) -> None:
+    rows = [
+        {"symbol_id": s, "exchange": "NSE", "composite_score": 100.0 - i}
+        for i, s in enumerate(["CCC", "AAA", "BBB"])
+    ]
+    stored = []
+    for name, frame in (
+        ("without", pd.DataFrame(rows)),
+        ("with", pd.DataFrame(rows).assign(rank_position=[1, 2, 3])),
+    ):
+        repo, registry = _repo(tmp_path / name)
+        repo.persist_rank_outputs(
+            _context(registry), {"ranked_signals": frame, "ranked_universe": frame.copy()}
+        )
+        with registry._reader() as conn:  # noqa: SLF001
+            stored.append([
+                conn.execute(
+                    f"SELECT symbol_id, rank_position FROM {table} ORDER BY symbol_id"
+                ).fetchall()
+                for table in ("rank_history", "rank_universe_history")
+            ])
+    assert stored[0] == stored[1]
+    assert stored[0][0] == [("AAA", 2), ("BBB", 3), ("CCC", 1)]

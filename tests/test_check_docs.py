@@ -9,19 +9,21 @@ EXPECTED_LOGICAL_STAGES = [
     "ingest",
     "features",
     "rank",
+    "execute",
+    "publish",
     "weekly_stage",
     "pattern_lane_scan",
     "scan_router",
     "investigator",
-    "opportunities",
     "fundamentals",
+    "fundamental_discovery",
+    "opportunities",
     "candidates",
     "candidate_tracker",
     "events",
-    "execute",
     "insight",
     "narrative",
-    "publish",
+    "daily_review",
     "perf_tracker",
 ]
 
@@ -39,7 +41,12 @@ def test_extract_orchestrator_stages_expands_features_once() -> None:
         "features_phase1",
         "features_snapshot",
     ]
-    assert persisted[1:8] == feature_substages
+    # Core runs first, so the feature substages are split across the two stage sets.
+    assert persisted[:8] == [
+        "ingest", "features_technical", "features_sector_rs", "features_phase1",
+        "features_snapshot", "rank", "execute", "publish",
+    ]
+    assert sorted(stage for stage in persisted if stage in feature_substages) == sorted(feature_substages)
 
 
 def test_system_guide_matches_code_and_has_valid_links() -> None:

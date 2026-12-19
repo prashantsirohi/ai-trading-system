@@ -366,3 +366,52 @@ def test_replay_keeps_early_stage1_out_of_final_list(bundle):
     row = next(r for r in p.universe if r["symbol"] == "TEST0")
     assert row["universe_state"] == "EXCLUDED"
     assert "LATE_BASE_FAILED_RANGE_CONTRACTION_RATIO" in row["reasons_json"]
+
+
+def _quarantine_row(trade_date, resolved_at):
+    return {
+        "symbol_id": "TEST0",
+        "exchange": "NSE",
+        "trade_date": trade_date,
+        "status": "resolved",
+        "created_at": "2026-01-01",
+        "resolved_at": resolved_at,
+    }
+
+
+def _test0(p):
+    return next(r for r in p.universe if r["symbol"] == "TEST0")
+
+
+def test_quarantine_cutoff_check_is_limited_to_the_metric_window(bundle):
+    late = "2026-09-12T00:00:00+00:00"
+    old = pd.DataFrame([_quarantine_row("2024-01-02", late)])
+    p = build_review_projection(replace(bundle, quarantine=old))
+    assert "MARKET_VERSION_AFTER_CUTOFF" not in _test0(p)["adapter_reasons_json"]
+    assert p.ordered
+    recent = pd.DataFrame([_quarantine_row("2026-09-01", late)])
+    p = build_review_projection(replace(bundle, quarantine=recent))
+    assert "MARKET_VERSION_AFTER_CUTOFF" in _test0(p)["adapter_reasons_json"]
+    assert not p.ordered
+
+
+def test_rank_position_is_carried_and_missing_stays_none(bundle):
+    def set_position(rows):
+        rows[0]["rank_position"] = 7
+
+    p = build_review_projection(changed_source(bundle, "rank", set_position))
+    assert p.ordered[0]["rank_position"] == 7
+    assert build_review_projection(bundle).ordered[0]["rank_position"] is None
+
+
+def test_cap_leaves_capped_names_in_universe_without_priority(bundle, monkeypatch):
+    from ai_trading_system.domains.opportunities import review_policy
+
+    monkeypatch.setattr(
+        review_policy, "POLICY", replace(review_policy.POLICY, max_review_rows=0)
+    )
+    p = build_review_projection(bundle)
+    assert not p.ordered and p.summary["truncated_rows"] == 1
+    row = _test0(p)
+    assert row["selected"] and row["review_priority"] is None
+    assert p.summary["ordered_rows"] == 0 and p.summary["selected_rows"] == 1

@@ -17,7 +17,14 @@ from ai_trading_system.domains.publish.publish_payloads import (
     build_publish_metadata,
 )
 from ai_trading_system.domains.publish.decision_bundle import build_publish_decision_bundle
-from ai_trading_system.domains.publish.telegram_summary_builder import build_telegram_summary, render_fundamental_pulse
+from ai_trading_system.domains.publish.channels.today import (
+    build_today_page,
+    core_status_so_far,
+    last_research_run,
+    load_stop_atr_multiple,
+    render_today_telegram,
+)
+from ai_trading_system.domains.publish.telegram_summary_builder import build_telegram_summary
 from ai_trading_system.domains.publish.watchlist_buckets import (
     assign_watchlist_buckets,
     summarize_buckets,
@@ -89,7 +96,8 @@ class PublishStage:
         "google_sheets_dashboard": "publish_optional",
         "google_sheets_final_review_pilot": "publish_optional",
         "google_sheets_daily_review_pilot": "publish_optional",
-        "google_sheets_decision": "publish_optional",
+        "google_sheets_today": "publish_optional",
+        "google_sheets_watchlist": "publish_optional",
         "google_sheets_breakout_pattern_review": "publish_optional",
         "google_sheets_publish_log": "publish_optional",
         "quantstats_dashboard_tearsheet": "publish_of_record",
@@ -178,6 +186,7 @@ class PublishStage:
         self._attach_daily_review_data(context, datasets)
         self._attach_breakout_pattern_review(context, datasets)
         self._attach_sync_freshness(context, datasets)
+        self._attach_today_page(context, datasets)
         self._attach_decision_bundle(context, datasets)
         ranked_df = datasets.get("ranked_signals", pd.DataFrame())
 
@@ -216,7 +225,6 @@ class PublishStage:
                         datasets.get("final_review_pilot_source_hashes") or []
                     ),
                     "google_sheets_daily_review_pilot": list(datasets.get("daily_review_source_hashes") or []),
-                    "google_sheets_decision": list(datasets.get("decision_source_hashes") or []),
                     "google_sheets_breakout_pattern_review": list(datasets.get("breakout_pattern_source_hashes") or []),
                 },
             },
@@ -477,29 +485,6 @@ class PublishStage:
         else:
             datasets["investigator_high_conviction"] = pd.DataFrame()
 
-        from ai_trading_system.ui.execution_api.services.readmodels.stage1_operator import (
-            get_stage1_context_by_symbol,
-            get_stage1_current,
-            get_stage1_exits,
-            get_stage1_summary,
-            get_stage1_transitions,
-        )
-
-        stage1_summary = get_stage1_summary(context.project_root)
-        datasets["stage1_operator_bundle"] = {
-            "summary": stage1_summary,
-            "current": get_stage1_current(
-                context.project_root, limit=500, sort_by="operator_priority", sort_direction="asc"
-            ),
-            "transitions": get_stage1_transitions(
-                context.project_root, trade_date=stage1_summary.get("as_of"), limit=1000
-            ),
-            "exits": get_stage1_exits(
-                context.project_root, trade_date=stage1_summary.get("as_of"), limit=1000
-            ),
-            "context_by_symbol": get_stage1_context_by_symbol(context.project_root),
-        }
-
     def _attach_fundamental_discovery_datasets(
         self,
         context: StageContext,
@@ -639,7 +624,7 @@ class PublishStage:
             state.update(reason=str(exc))
 
     def _attach_sync_freshness(self, context: StageContext, datasets: Dict[str, Any]) -> None:
-        """Read-only data-sync freshness strip for ``00_Decision`` and local summaries."""
+        """Read-only data-sync freshness strip for ``00_Today`` and local summaries."""
         try:
             from ai_trading_system.domains.publish.sync_freshness import collect_sync_freshness
 
@@ -651,21 +636,20 @@ class PublishStage:
         except Exception:
             datasets["sync_freshness"] = None
 
-    def _attach_queue_evidence(self, context: StageContext, datasets: Dict[str, Any]) -> None:
-        """Optional outcome-by-queue scoreboard; absence leaves the tab saying so."""
-        datasets["decision_queue_evidence"] = None
-        datasets["decision_source_hashes"] = list(datasets.get("daily_review_source_hashes") or [])
-        try:
-            from ai_trading_system.pipeline.contracts import compute_file_hash
-            from ai_trading_system.platform.db.paths import get_domain_paths
-
-            paths = get_domain_paths(project_root=context.project_root, data_domain=context.params.get("data_domain", "operational"))
-            path = paths.reports_dir / "daily_review_outcomes" / "queue_scoreboard.csv"
-            if path.exists():
-                datasets["decision_queue_evidence"] = pd.read_csv(path, keep_default_na=False)
-                datasets["decision_source_hashes"].append(compute_file_hash(path))
-        except Exception:  # evidence is advisory; never block the tab
-            datasets["decision_queue_evidence"] = None
+    def _attach_today_page(self, context: StageContext, datasets: Dict[str, Any]) -> None:
+        """Assemble the ``00_Today`` page from rank artifacts, ``paper_book`` and a registry lookup."""
+        paper_book = self._read_json_artifact_safe(context.artifact_for("execute", "paper_book")) or None
+        datasets["paper_book"] = paper_book
+        datasets["today_page"] = build_today_page(
+            run_date=context.run_date,
+            ranked=datasets.get("ranked_signals"),
+            payload=datasets.get("dashboard_payload"),
+            paper_book=paper_book,
+            sync_freshness=datasets.get("sync_freshness"),
+            core_status=core_status_so_far(context.registry, context.run_id),
+            last_research=last_research_run(context.registry, context.run_date, context.params.get("data_domain", "operational")),
+            atr_multiple=load_stop_atr_multiple(),
+        )
 
     def _attach_daily_review_data(self, context: StageContext, datasets: Dict[str, Any]) -> None:
         state = {"status": "disabled"}
@@ -700,7 +684,6 @@ class PublishStage:
                             daily_review_source_hashes=sorted(a.content_hash for a in artifacts))
             state.update(status="ready", source_status=summary["status"], rows=len(frames[0]),
                          source_run_id=context.run_id)
-            self._attach_queue_evidence(context, datasets)
         except Exception as exc:
             state.update(status="not_published", reason=str(exc))
 
@@ -849,18 +832,18 @@ class PublishStage:
         if bool(context.params.get("local_publish", False)):
             return {"local_summary": self._publish_local_summary}
 
+        # Tab order matters: the dashboard handler hides retired tabs and reorders last.
         handlers: Dict[str, Callable[[StageContext, StageArtifact, Dict[str, pd.DataFrame]], Dict[str, Any] | bool | None]] = {
             "google_sheets_portfolio": self._publish_portfolio,
+            "google_sheets_today": self._publish_today,
+            "google_sheets_watchlist": self._publish_watchlist,
+            "google_sheets_dashboard": self._publish_dashboard_payload,
             "telegram_summary": self._publish_telegram_summary,
         }
-        if datasets.get("dashboard_payload") or not datasets.get("ranked_signals", pd.DataFrame()).empty:
-            handlers["google_sheets_dashboard"] = self._publish_dashboard_payload
         if datasets.get("final_review_pilot_ready") is True:
             handlers["google_sheets_final_review_pilot"] = self._publish_final_review_pilot
         if datasets.get("daily_review_ready") is True:
             handlers["google_sheets_daily_review_pilot"] = self._publish_daily_review
-            # After the pilot so 00_Decision keeps the first tab position.
-            handlers["google_sheets_decision"] = self._publish_decision
         if datasets.get("breakout_pattern_review_ready") is True:
             handlers["google_sheets_breakout_pattern_review"] = self._publish_breakout_pattern_review
         has_fundamentals = any(
@@ -926,19 +909,10 @@ class PublishStage:
         return publish_daily_review(datasets["daily_review_rows"], datasets["daily_review_changes"],
                                     datasets["daily_review_summary"], run_id=context.run_id, run_date=context.run_date)
 
-    def _publish_decision(self, context, rank_artifact, datasets):
-        from ai_trading_system.domains.publish.channels.decision import publish_decision
+    def _publish_today(self, context, rank_artifact, datasets):
+        from ai_trading_system.domains.publish.channels.today import publish_today
 
-        return publish_decision(
-            datasets["daily_review_rows"],
-            datasets["daily_review_changes"],
-            datasets["daily_review_summary"],
-            datasets.get("dashboard_payload") or {},
-            datasets.get("decision_queue_evidence"),
-            run_id=context.run_id,
-            run_date=context.run_date,
-            sync_freshness=datasets.get("sync_freshness"),
-        )
+        return publish_today(datasets["today_page"])
 
     def _publish_breakout_pattern_review(self, context, rank_artifact, datasets):
         from ai_trading_system.domains.publish.channels.google_sheets import publish_breakout_pattern_review
@@ -982,119 +956,24 @@ class PublishStage:
         datasets: Dict[str, pd.DataFrame],
     ) -> Dict[str, Any]:
         from ai_trading_system.domains.publish.dashboard import publish_dashboard_payload
-        from ai_trading_system.domains.publish.channels.weekly_pdf import metrics as weekly_metrics
-
-        weekly_data = self._load_weekly_report_data(context, datasets)
-        prior_ranked_df = pd.DataFrame()
-        prior_watchlist_df = self._load_prior_watchlist(context)
-        pattern_df = datasets.get("pattern_scan") if isinstance(datasets.get("pattern_scan"), pd.DataFrame) else pd.DataFrame()
-        failed_breakouts_df = pd.DataFrame()
-        rank_summary = self._read_json_artifact_safe(context.artifact_for("rank", "rank_summary"))
-        if weekly_data is not None:
-            prior_ranked_df = weekly_data.prior_ranked_signals
-            if pattern_df.empty:
-                pattern_df = weekly_data.pattern_scan
-            failed_breakouts_df = weekly_metrics.detect_failed_breakouts(
-                weekly_data.breakout_scan,
-                weekly_data.prior_breakouts_per_run,
-                weekly_data.ranked_signals,
-                top_n=25,
-            )
 
         result = publish_dashboard_payload(
             datasets.get("dashboard_payload", {}),
             project_root=context.project_root,
             run_date=context.run_date,
-            ranked_df=datasets.get("ranked_signals"),
-            breakout_df=datasets.get("breakout_scan"),
-            stock_scan_df=datasets.get("stock_scan"),
             sector_df=datasets.get("sector_dashboard"),
-            prior_ranked_df=prior_ranked_df,
-            failed_breakouts_df=failed_breakouts_df,
-            pattern_df=pattern_df,
-            watchlist_df=datasets.get("watchlist_candidates"),
-            candidate_tracker_df=datasets.get("candidate_tracker_current"),
-            investigator_scores_df=datasets.get("investigator_scores"),
-            investigator_repeat_df=datasets.get("investigator_repeat_tracker"),
-            investigator_active_df=datasets.get("investigator_active_watchlist"),
-            investigator_trap_df=datasets.get("investigator_trap_log"),
-            investigator_final_gate_df=datasets.get("investigator_final_3q_gate"),
-            investigator_performance_summary_df=datasets.get("investigator_performance_summary"),
-            fundamental_thesis_df=datasets.get("fundamental_thesis_universe"),
-            technical_evidence_df=datasets.get("technical_evidence_labels"),
-            technical_evidence_cohorts_df=datasets.get("technical_evidence_cohorts"),
             sector_rotation_df=datasets.get("sector_rotation"),
-            industry_rotation_df=datasets.get("industry_rotation"),
-            investigator_payload=datasets.get("investigator_payload"),
             decision_bundle=datasets.get("decision_bundle"),
-            ranking_feedback=self._load_ranking_feedback(context),
-            rank_artifact_uri=rank_artifact.uri,
-            run_id=context.run_id,
-            rank_summary=rank_summary,
-            prior_watchlist_df=prior_watchlist_df,
-            stage1_operator_bundle=datasets.get("stage1_operator_bundle"),
         )
         return {
             "report_id": "dashboard_sheet",
-            "sheet_name": result.get("sheet_name") if isinstance(result, dict) else None,
-            "google_sheets_quota_limited": result.get("google_sheets_quota_limited") if isinstance(result, dict) else False,
-            "retry_recommended_after_seconds": result.get("retry_recommended_after_seconds") if isinstance(result, dict) else None,
-            "sheets_requests_attempted": result.get("sheets_requests_attempted", 0) if isinstance(result, dict) else 0,
-            "sheets_rows_written": result.get("sheets_rows_written", 0) if isinstance(result, dict) else 0,
-            "google_sheets_error": result.get("google_sheets_error") if isinstance(result, dict) else None,
-            "daily_report": result.get("daily_report") if isinstance(result, dict) else None,
+            "google_sheets_quota_limited": result.get("google_sheets_quota_limited"),
+            "retry_recommended_after_seconds": result.get("retry_recommended_after_seconds"),
+            "sheets_requests_attempted": result.get("sheets_requests_attempted", 0),
+            "sheets_rows_written": result.get("sheets_rows_written", 0),
+            "google_sheets_error": result.get("google_sheets_error"),
+            "cleanup": result.get("cleanup"),
         }
-
-    def _load_prior_watchlist(self, context: StageContext) -> pd.DataFrame:
-        try:
-            from ai_trading_system.domains.publish.channels.weekly_pdf import history
-
-            current_date = history.parse_run_date(context.run_id)
-            if current_date is None and context.run_date:
-                current_date = datetime.fromisoformat(str(context.run_date)).date()
-            if current_date is None:
-                return pd.DataFrame()
-            pipeline_runs_dir = history.resolve_pipeline_runs_dir(
-                context.project_root,
-                data_domain=str(context.params.get("data_domain", "operational")),
-            )
-            prior_runs = [
-                run
-                for run in history.list_pipeline_runs(pipeline_runs_dir)
-                if run.run_id != context.run_id and run.run_date < current_date
-            ]
-            if not prior_runs:
-                return pd.DataFrame()
-            prior = prior_runs[-1]
-            path = prior.rank_attempt_dir / "watchlist_candidates.csv"
-            if not path.exists():
-                return pd.DataFrame()
-            return pd.read_csv(path)
-        except Exception:
-            return pd.DataFrame()
-
-    def _load_ranking_feedback(self, context: StageContext) -> Dict[str, Any]:
-        artifact = context.artifact_for("perf_tracker", "perf_tracker_ranking_feedback_summary")
-        if artifact is not None:
-            payload = self._read_json_artifact_safe(artifact)
-            if payload:
-                return payload
-        try:
-            from ai_trading_system.research.perf_tracker.reports import build_ranking_feedback_summary
-
-            return build_ranking_feedback_summary(project_root=context.project_root)
-        except Exception as exc:
-            return {
-                "status": "missing",
-                "as_of": None,
-                "lookback_days": 180,
-                "rank_bucket_rows": [],
-                "factor_ic_rows": [],
-                "bucket_rows": [],
-                "drift_rows": [],
-                "recommendations": [],
-                "warnings": [f"ranking feedback unavailable: {exc}"],
-            }
 
     def _publish_sector_dashboard(
         self,
@@ -1193,6 +1072,8 @@ class PublishStage:
         rank_artifact: StageArtifact,
         targets: list[dict[str, Any]],
     ) -> str | None:
+        if bool(context.params.get("local_publish", False)):
+            return None
         if bool(context.params.get("disable_google_sheets_run_log", False)):
             return None
         if not targets:
@@ -1298,31 +1179,7 @@ class PublishStage:
         from ai_trading_system.domains.publish.channels.telegram import TelegramReporter
 
         reporter = TelegramReporter(report_dir=context.project_root / "reports")
-        telegram_datasets = dict(datasets)
-        telegram_datasets["ranked_signals_full"] = datasets.get("ranked_signals")
-        weekly_data = self._load_weekly_report_data(context, datasets)
-        if weekly_data is not None:
-            telegram_datasets["prior_ranked_signals"] = weekly_data.prior_ranked_signals
-            telegram_datasets["prior_breakouts_per_run"] = weekly_data.prior_breakouts_per_run
-        publish_rows = pd.DataFrame(datasets.get("publish_rows_telegram", []))
-        if not publish_rows.empty:
-            telegram_datasets["ranked_signals"] = publish_rows
-        bundle = datasets.get("decision_bundle")
-        if bundle is not None and getattr(bundle, "telegram_digest", None):
-            message = str(bundle.telegram_digest)
-        else:
-            message = str(datasets.get("insight_telegram_summary") or "").strip()
-        if message and bundle is None:
-            watchlist_df = datasets.get("watchlist_candidates", pd.DataFrame())
-            if isinstance(watchlist_df, pd.DataFrame) and not watchlist_df.empty:
-                from ai_trading_system.domains.publish.channels.watchlist_digest import render_watchlist_telegram
-
-                message = message.rstrip() + "\n\n" + render_watchlist_telegram(watchlist_df, top_n=10)
-        else:
-            message = self._build_telegram_tearsheet(context, telegram_datasets)
-        pulse = render_fundamental_pulse(telegram_datasets)
-        if pulse and "Fundamental Pulse" not in message:
-            message = message.rstrip() + "\n\n" + pulse
+        message = render_today_telegram(datasets["today_page"])
         if not reporter.send_message(message):
             detail = reporter.last_error or "unknown Telegram error"
             if reporter.last_health_check and reporter.last_health_check.get("status") == "failed":

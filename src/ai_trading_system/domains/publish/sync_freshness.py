@@ -1,4 +1,4 @@
-"""Read-only Data Sync Freshness metrics for ``00_Decision``."""
+"""Read-only Data Sync Freshness metrics for ``00_Today``."""
 
 from __future__ import annotations
 
@@ -81,7 +81,7 @@ def collect_sync_freshness(
 
 
 def format_sync_freshness_strip(metrics: dict[str, Any]) -> str:
-    """Format a compact single-line freshness strip for the ``00_Decision`` header."""
+    """Format a compact single-line freshness strip for the ``00_Today`` health section."""
     ohlcv_label = metrics.get("ohlcv_label") or "n/a"
     delivery_label = metrics.get("delivery_label") or "n/a"
     synced_today = int(metrics.get("screener_synced_today") or 0)

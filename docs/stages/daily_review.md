@@ -16,7 +16,7 @@ It adds no database schema or parallel watchlist store.
 
 ## Entrypoints
 
-`--daily-review-mode shadow` inserts `daily_review` immediately before `publish`
+`--daily-review-mode shadow` adds `daily_review` (a research stage, after `narrative`)
 when using the default CLI stage list. The default is off. The daily shadow
 wrapper enables it. CLI use requires `--final-review-mode shadow`, which retains
 its registry-shadow prerequisite. Explicit stage lists remain authoritative.

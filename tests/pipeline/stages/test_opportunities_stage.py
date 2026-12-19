@@ -128,7 +128,8 @@ def test_pipeline_order_and_cli_defaults_are_feature_flagged(tmp_path):
     routed = orchestrator._normalize_stage_names(
         None, opportunity_scan_routing_mode="compare"
     )
-    assert routed.index("weekly_stage") == routed.index("rank") + 1
+    # Research stages (including weekly_stage and scan_router) run after core publish.
+    assert routed.index("publish") < routed.index("weekly_stage")
     assert routed.index("scan_router") == routed.index("weekly_stage") + 1
 
 

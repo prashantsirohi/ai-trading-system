@@ -27,6 +27,7 @@ from typing import Any, Callable, Iterable
 
 import duckdb
 
+from ai_trading_system.domains.ingest.backup_retention import log_retention_dry_run
 from ai_trading_system.domains.ingest.bse_bhavcopy_backfill import (
     FEATURE_TYPES,
     backfill_bse_bhavcopy,
@@ -1178,6 +1179,8 @@ def run_new_symbol_onboarding(
     report_path = report_dir / f"{run_id}.json"
     report["report_path"] = str(report_path)
     report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    if report["status"] != "failed":
+        log_retention_dry_run(paths)
     return report
 
 

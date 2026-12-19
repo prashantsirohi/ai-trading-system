@@ -69,6 +69,9 @@ class TradingRuleEngine:
 
         intents: list[RiskOrderIntent] = []
         exited_symbols: set[str] = set()
+        sold_weight: dict[str, float] = {}
+        proceeds = 0.0
+        equity = max(float(portfolio.equity), 1.0)
 
         # ----- 1. Exits first.
         surviving_positions: list[PositionSnapshot] = []
@@ -82,6 +85,9 @@ class TradingRuleEngine:
             )
             if decision.should_exit:
                 exited_symbols.add(position.symbol_id)
+                value = position.shares * market.close
+                proceeds += value
+                sold_weight[position.sector] = sold_weight.get(position.sector, 0.0) + value / equity
                 intents.append(
                     RiskOrderIntent(
                         symbol_id=position.symbol_id,
@@ -108,12 +114,13 @@ class TradingRuleEngine:
 
         # ----- 2. Recompute portfolio snapshot after hypothetical exits.
         post_exit_portfolio = PortfolioSnapshot(
-            cash=portfolio.cash,
+            cash=portfolio.cash + proceeds,
             equity=portfolio.equity,
             positions=tuple(surviving_positions),
-            sector_exposure=_recompute_sector_exposure(
-                surviving_positions, portfolio.sector_exposure, portfolio.positions
-            ),
+            sector_exposure={
+                sector: max(exposure - sold_weight.get(sector, 0.0), 0.0)
+                for sector, exposure in portfolio.sector_exposure.items()
+            },
         )
 
         # ----- 3. Entries on the post-exit snapshot, highest rank first.
@@ -132,7 +139,8 @@ class TradingRuleEngine:
             if shares <= 0:
                 continue
             allowed, reasons = check_constraints(
-                candidate, market, shares, running_portfolio, self.config
+                candidate, market, shares, running_portfolio, self.config,
+                initial_stop=decision.initial_stop,
             )
             if not allowed:
                 continue
@@ -159,26 +167,6 @@ class TradingRuleEngine:
             )
 
         return intents
-
-
-def _recompute_sector_exposure(
-    surviving: list[PositionSnapshot],
-    original: dict[str, float],
-    original_positions: tuple[PositionSnapshot, ...],
-) -> dict[str, float]:
-    """Re-weight sector exposure proportionally after removing exited symbols.
-
-    Approximation good enough for in-bar entry gating; the next tick will load
-    a fresh portfolio snapshot from the real ledger.
-    """
-    if not original_positions:
-        return dict(original)
-    survivors = {p.symbol_id for p in surviving}
-    removed_count = sum(1 for p in original_positions if p.symbol_id not in survivors)
-    if removed_count == 0:
-        return dict(original)
-    scale = len(surviving) / max(len(original_positions), 1)
-    return {sector: exposure * scale for sector, exposure in original.items()}
 
 
 def _add_hypothetical_position(

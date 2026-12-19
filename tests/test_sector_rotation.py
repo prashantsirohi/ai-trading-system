@@ -484,3 +484,18 @@ def _ranked_fixture() -> pd.DataFrame:
             {"symbol_id": "DDD", "composite_score": 72.0, "prox_high": 10.0},
         ]
     )
+
+
+def test_rotation_history_exports_keep_only_the_last_260_sessions():
+    import pandas as pd
+
+    from ai_trading_system.domains.ranking.sector_rotation import ROTATION_HISTORY_SESSIONS, _last_sessions
+
+    dates = pd.bdate_range("2020-01-01", periods=300).strftime("%Y-%m-%d")
+    frame = pd.DataFrame({"date": list(dates) * 2, "rotation_group_name": ["A"] * 300 + ["B"] * 300})
+    kept = _last_sessions(frame)
+    assert ROTATION_HISTORY_SESSIONS == 260
+    assert kept["date"].nunique() == 260
+    assert kept["date"].min() == dates[-260] and kept["date"].max() == dates[-1]
+    assert len(kept) == 520  # every group keeps its rows for those sessions
+    assert _last_sessions(frame.iloc[0:0]).empty

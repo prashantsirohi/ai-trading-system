@@ -6,7 +6,7 @@ import json
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, List, Optional
 
@@ -191,6 +191,21 @@ class ExecutionStore:
                     decided_at TIMESTAMP NOT NULL,
                     payload_hash TEXT NOT NULL,
                     payload_json TEXT NOT NULL
+                )
+                """
+            )
+            for table in ("execution_order", "execution_fill"):
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS book_id TEXT")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS paper_book_session (
+                    book_id TEXT NOT NULL,
+                    session DATE NOT NULL,
+                    run_id TEXT NOT NULL,
+                    state_json TEXT NOT NULL,
+                    summary_json TEXT NOT NULL,
+                    created_at TIMESTAMP NOT NULL,
+                    PRIMARY KEY (book_id, session)
                 )
                 """
             )
@@ -407,16 +422,18 @@ class ExecutionStore:
             conn.close()
 
     @staticmethod
-    def _upsert_order_on_connection(conn: duckdb.DuckDBPyConnection, order: OrderRecord) -> None:
+    def _upsert_order_on_connection(
+        conn: duckdb.DuckDBPyConnection, order: OrderRecord, book_id: str | None = None
+    ) -> None:
         conn.execute(
                 """
                 INSERT INTO execution_order (
                     order_id, broker, symbol_id, quantity, side, exchange, order_type,
                     product_type, validity, status, submitted_at, updated_at,
                     correlation_id, broker_order_id, limit_price, stop_price,
-                    requested_price, avg_fill_price, filled_quantity, metadata_json
+                    requested_price, avg_fill_price, filled_quantity, metadata_json, book_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(order_id) DO UPDATE SET
                     broker = excluded.broker,
                     symbol_id = excluded.symbol_id,
@@ -436,7 +453,8 @@ class ExecutionStore:
                     requested_price = excluded.requested_price,
                     avg_fill_price = excluded.avg_fill_price,
                     filled_quantity = excluded.filled_quantity,
-                    metadata_json = excluded.metadata_json
+                    metadata_json = excluded.metadata_json,
+                    book_id = excluded.book_id
                 """,
                 [
                     order.order_id,
@@ -459,6 +477,7 @@ class ExecutionStore:
                     order.avg_fill_price,
                     order.filled_quantity,
                     json.dumps(order.metadata or {}, sort_keys=True),
+                    book_id,
                 ],
             )
 
@@ -474,14 +493,16 @@ class ExecutionStore:
             conn.close()
 
     @staticmethod
-    def _append_fill_on_connection(conn: duckdb.DuckDBPyConnection, fill: FillRecord) -> None:
+    def _append_fill_on_connection(
+        conn: duckdb.DuckDBPyConnection, fill: FillRecord, book_id: str | None = None
+    ) -> None:
         conn.execute(
                     """
                     INSERT INTO execution_fill (
                         fill_id, order_id, broker, symbol_id, quantity, price,
-                        filled_at, side, exchange, broker_fill_id, metadata_json
+                        filled_at, side, exchange, broker_fill_id, metadata_json, book_id
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(fill_id) DO NOTHING
                     """,
                     [
@@ -496,6 +517,7 @@ class ExecutionStore:
                         fill.exchange,
                         fill.broker_fill_id,
                         json.dumps(fill.metadata or {}, sort_keys=True),
+                        book_id,
                     ],
                 )
 
@@ -989,6 +1011,164 @@ class ExecutionStore:
             return [dict(zip(columns, row)) for row in rows]
         finally:
             conn.close()
+
+    # ---- paper book (one row per processed session) ----------------------
+
+    def load_paper_session(self, book_id: str, session: date | None = None) -> Optional[dict]:
+        """Latest stored session of a book, or the given one: session, run_id, state, summary."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT session, run_id, state_json, summary_json
+                FROM paper_book_session
+                WHERE book_id = ? AND (? IS NULL OR session = ?)
+                ORDER BY session DESC
+                LIMIT 1
+                """,
+                [book_id, session, session],
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return {
+            "session": row[0],
+            "run_id": row[1],
+            "state": json.loads(row[2]),
+            "summary": json.loads(row[3]),
+        }
+
+    def list_legacy_open_positions(self) -> List[dict]:
+        """Open quantity per symbol from fills that belong to no book (the pre-core_v1 ledger)."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT
+                    symbol_id,
+                    exchange,
+                    SUM(CASE WHEN side = 'BUY' THEN quantity ELSE -quantity END) AS net_quantity,
+                    arg_max(price, filled_at) AS last_price
+                FROM execution_fill
+                WHERE book_id IS NULL
+                GROUP BY 1, 2
+                HAVING SUM(CASE WHEN side = 'BUY' THEN quantity ELSE -quantity END) > 0
+                ORDER BY symbol_id
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            {"symbol_id": r[0], "exchange": r[1], "quantity": int(r[2]), "last_price": float(r[3])}
+            for r in rows
+        ]
+
+    def save_paper_session(
+        self,
+        *,
+        book_id: str,
+        session: date,
+        run_id: str,
+        state: dict,
+        summary: dict,
+        orders: Iterable[OrderRecord],
+        fills: Iterable[FillRecord],
+        stops: Iterable[dict],
+        closed_stop_keys: Iterable[str],
+        drawdown: dict,
+        cutover_orders: Iterable[OrderRecord] = (),
+        cutover_fills: Iterable[FillRecord] = (),
+    ) -> bool:
+        """Write one session in a single transaction; the caller holds ``execution_batch_lock``.
+
+        Returns False and writes nothing when the session is already stored. Cutover
+        orders/fills close the legacy ledger (book_id stays NULL) and switch off every
+        legacy stop; they are only passed on the book's first session.
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN TRANSACTION")
+            try:
+                if conn.execute(
+                    "SELECT 1 FROM paper_book_session WHERE book_id = ? AND session = ?",
+                    [book_id, session],
+                ).fetchone():
+                    conn.execute("ROLLBACK")
+                    return False
+                now = datetime.now(timezone.utc)
+                cutover_orders, cutover_fills = list(cutover_orders), list(cutover_fills)
+                if cutover_orders or cutover_fills:
+                    conn.execute(
+                        "UPDATE execution_position_stop SET status = 'INACTIVE', updated_at = ? "
+                        "WHERE status = 'ACTIVE'",
+                        [now],
+                    )
+                for order in cutover_orders:
+                    self._upsert_order_on_connection(conn, order)
+                for fill in cutover_fills:
+                    self._append_fill_on_connection(conn, fill)
+                for order in orders:
+                    self._upsert_order_on_connection(conn, order, book_id)
+                for fill in fills:
+                    self._append_fill_on_connection(conn, fill, book_id)
+                for key in closed_stop_keys:
+                    conn.execute(
+                        "UPDATE execution_position_stop SET status = 'INACTIVE', updated_at = ? "
+                        "WHERE position_key = ?",
+                        [now, key],
+                    )
+                for stop in stops:
+                    conn.execute(
+                        """
+                        INSERT INTO execution_position_stop (
+                            position_key, symbol_id, exchange, quantity, entry_price,
+                            stop_price, atr_multiplier, status, created_at, updated_at, metadata_json
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)
+                        ON CONFLICT(position_key) DO UPDATE SET
+                            quantity = excluded.quantity,
+                            entry_price = excluded.entry_price,
+                            stop_price = excluded.stop_price,
+                            atr_multiplier = excluded.atr_multiplier,
+                            status = 'ACTIVE',
+                            updated_at = excluded.updated_at,
+                            metadata_json = excluded.metadata_json
+                        """,
+                        [
+                            stop["position_key"], stop["symbol_id"], stop["exchange"],
+                            stop["quantity"], stop["entry_price"], stop["stop_price"],
+                            stop["atr_multiplier"], now, now,
+                            json.dumps(stop.get("metadata") or {}, sort_keys=True),
+                        ],
+                    )
+                peak = drawdown["peak_value"]
+                conn.execute(
+                    """
+                    INSERT INTO execution_drawdown (
+                        run_id, timestamp, snapshot_type, portfolio_value, peak_value,
+                        drawdown_pct, portfolio_heat, metadata_json
+                    )
+                    VALUES (?, ?, 'eod', ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        run_id, now, drawdown["portfolio_value"], peak,
+                        (drawdown["portfolio_value"] / peak - 1.0) * 100.0 if peak > 0 else 0.0,
+                        drawdown["portfolio_heat"],
+                        json.dumps({"book_id": book_id, "session": session.isoformat()}),
+                    ],
+                )
+                conn.execute(
+                    "INSERT INTO paper_book_session VALUES (?, ?, ?, ?, ?, ?)",
+                    [book_id, session, run_id, json.dumps(state), json.dumps(summary, default=str), now],
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+        return True
 
     @staticmethod
     def _order_from_row(row: dict) -> OrderRecord:

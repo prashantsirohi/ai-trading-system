@@ -24,6 +24,7 @@ from ai_trading_system.domains.opportunities.review_policy import (
     SetupEvidence,
     UniverseEvidence,
     evaluate_review,
+    REVIEW_READINESS_GROUPS,
     ordered_review_list,
 )
 from ai_trading_system.domains.opportunities.review_sources import (
@@ -34,7 +35,7 @@ from ai_trading_system.domains.opportunities.review_sources import (
 )
 from ai_trading_system.domains.opportunities.policy_snapshot import PolicySnapshot
 
-ADAPTER_VERSION = "final-review-adapter-v2"
+ADAPTER_VERSION = "final-review-adapter-v3"
 REVIEW_FIELDS = (
     "review_priority",
     "exchange",
@@ -48,6 +49,7 @@ REVIEW_FIELDS = (
     "combination",
     "readiness",
     "rank_score",
+    "rank_position",
     "position_attention_required",
     "policy_version",
     "policy_hash",
@@ -324,23 +326,25 @@ def _market_context(
         if known.gt(bundle.decision_at).any():
             issues.append("MARKET_VERSION_AFTER_CUTOFF")
     q = quarantine
-    for field in ("created_at", "resolved_at"):
-        if (
-            not q.empty
-            and field in q
-            and pd.to_datetime(q[field], errors="coerce", utc=True)
-            .gt(bundle.decision_at)
-            .any()
-        ):
-            issues.append("MARKET_VERSION_AFTER_CUTOFF")
-    if (
-        not q.empty
-        and (
-            (q.exchange.eq(key[0]) & q.symbol_id.eq(key[1]) & ~q.status.eq("resolved"))
+    if not q.empty:
+        in_window = (
+            q.exchange.eq(key[0])
+            & q.symbol_id.eq(key[1])
             & (pd.to_datetime(q.trade_date).dt.date >= window.day.iloc[0])
-        ).any()
-    ):
-        issues.append("UNRESOLVED_MARKET_QUARANTINE")
+        )
+        for field in ("created_at", "resolved_at"):
+            if (
+                field in q
+                and (
+                    in_window
+                    & pd.to_datetime(q[field], errors="coerce", utc=True).gt(
+                        bundle.decision_at
+                    )
+                ).any()
+            ):
+                issues.append("MARKET_VERSION_AFTER_CUTOFF")
+        if (in_window & ~q.status.eq("resolved")).any():
+            issues.append("UNRESOLVED_MARKET_QUARANTINE")
     if key[0] != "NSE" or not calendar:
         issues.append("EXCHANGE_CALENDAR_UNVERIFIED")
     elif not set(
@@ -748,6 +752,7 @@ def build_review_projection(bundle: ReviewSourceBundle) -> ReviewProjection:
         if len(rank_rows) == 1:
             r = rank_rows[0]
             score = _number(r.get("composite_score_adjusted"))
+            position = _number(r.get("rank_position"))
             rank = RankEvidence(
                 _stamp(
                     bundle,
@@ -757,6 +762,7 @@ def build_review_projection(bundle: ReviewSourceBundle) -> ReviewProjection:
                     "upstream-rank-context",
                 ),
                 score if score is not None else _number(r.get("composite_score")),
+                int(position) if position is not None else None,
             )
         pos = grouped["positions"].get(key, [])
         valid_pos = [
@@ -915,7 +921,10 @@ def build_review_projection(bundle: ReviewSourceBundle) -> ReviewProjection:
         "position_represented_cycles": len(observed_cycles),
         "position_missing_cycles": missing_cycles,
         "position_coverage_known": not bundle.sources["positions"].issue,
-        "truncated_rows": 0,
+        "truncated_rows": sum(
+            r["selected"] and r["readiness"] in REVIEW_READINESS_GROUPS for r in universe
+        )
+        - len(ordered),
         "execution_or_lifecycle_authority_changed": False,
     }
     summary["decision_content_hash"] = digest_bytes(json_text(universe).encode())

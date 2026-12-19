@@ -214,14 +214,12 @@ not environment variables or mutable rank-stage flags.
 
 ## Execution safety controls
 
-- `--strategy-mode technical|ml|hybrid_confirm|hybrid_overlay`
-- `--execution-top-n`, `--execution-ml-horizon`, `--execution-ml-confirm-threshold`
-- `--execution-capital`, `--execution-fixed-quantity`
-- `--execution-regime`, `--execution-regime-multiplier`
-- `--paper-slippage-bps`
-- `--execution-breakout-linkage off|soft_gate`
+Execution always runs the `core_v1` paper book (`config/risk_profiles/core_v1.yaml`) with regime limits overlaid. Legacy execution CLI flags (`--strategy-mode`, `--execution-top-n`, `--execution-capital`, `--execution-breakout-linkage`, etc.) have been removed.
 
-**Current behavior:** stage always uses paper execution. Live Dhan adapter is disabled at the source — see [`docs/reference/execution_policy.md`](execution_policy.md). UI-triggered default pipeline runs do not include `execute`.
+- `allow_untrusted_execution` / `block_degraded_execution` — data-trust entry gate params (exits and stops continue on trusted bars)
+- `execution_raw_regime_overrides_on_disagreement` — blocks new paper entries on dangerous raw-vs-confirmed regime disagreement
+
+**Current behavior:** stage always uses paper execution via `paper_book.py` / `paper_engine.py`. Broker adapters are unreachable from `ExecuteStage`. See [`docs/reference/execution_policy.md`](execution_policy.md).
 
 ## Insight and narrative cadence
 

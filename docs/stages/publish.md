@@ -9,12 +9,12 @@
 
 ## Purpose
 
-Take rank/event/insight/narrative artifacts, attach 4-bucket watchlist, build channel datasets and a publish decision bundle, then dispatch each channel through `PublisherDeliveryManager` (which handles idempotency, dedup, retry, and delivery logging). Rank CSV/JSON artifacts remain the source of truth; Google Sheets is only an operator-facing summary workbook, not a warehouse.
+Take rank artifacts and the execute `paper_book`, attach 4-bucket watchlist, build channel datasets and a publish decision bundle, then dispatch each channel through `PublisherDeliveryManager` (which handles idempotency, dedup, retry, and delivery logging). Rank CSV/JSON artifacts remain the source of truth; Google Sheets is only an operator-facing summary workbook, not a warehouse.
 
 ## Entrypoints
 
 - Stage wrapper: [`src/ai_trading_system/pipeline/stages/publish.py::PublishStage`](../../src/ai_trading_system/pipeline/stages/publish.py)
-- Runs after `narrative`, before `perf_tracker` (`PIPELINE_ORDER` in [`pipeline/orchestrator.py:41`](../../src/ai_trading_system/pipeline/orchestrator.py))
+- Last stage of the core run (ingest, features, rank, execute, publish). Research stages (investigator, opportunities, events, insight, narrative, daily_review ...) run after publish, so publish works fully when none of their artifacts exist.
 - Test CLI: `ai-trading-publish-test` ([`pipeline/publish_test.py`](../../src/ai_trading_system/pipeline/publish_test.py))
 
 Narrative Telegram and daily/weekly insight overlays require a `validation_report` artifact with `status=passed`. Missing or failed validation suppresses both, including artifacts from older narrative code that retained rejected text. Deterministic rank/event publishing remains independent.
@@ -23,6 +23,7 @@ Narrative Telegram and daily/weekly insight overlays require a `validation_repor
 
 - **Required artifact:** `rank.ranked_signals` ([`publish.py:91`](../../src/ai_trading_system/pipeline/stages/publish.py))
 - **Optional rank artifacts:** `breakout_scan`, `pattern_scan`, `sector_dashboard`, `dashboard_payload`, `watchlist_candidates`
+- **Paper book:** optional `execute.paper_book` (`paper_book.json`). Missing or unreadable, `00_Today` and Telegram still publish and say the paper book is unavailable.
 - **Fundamentals fallback:** `watchlist_candidates`, `fundamental_summary`, `fundamental_scores` from `fundamentals` stage when not present. The fundamental watchlist remains a separate publish dataset and does not replace `rank.watchlist_candidates` in the daily decision banner or operator watchlist.
 - **Fundamental discovery:** optional `fundamental_thesis_universe` and `fundamental_thesis_summary` from the shadow `fundamental_discovery` stage.
 - **Shadow technical evidence:** optional `technical_evidence_labels` and `technical_evidence_cohorts` from `opportunities`. They are presentation-only inputs for the Google Sheets dashboard and retain independent `MET`, `NOT_MET`, `UNKNOWN`, and `NOT_APPLICABLE` states.
@@ -41,18 +42,19 @@ Under `data/pipeline_runs/<run_id>/publish/attempt_<n>/`:
 | `watchlist_buckets` | `watchlist_buckets.csv` (Phase-5 4-bucket taxonomy) |
 
 External side effects (per channel role, see below):
-- Google Sheets operator-summary writes, including `09_Final_Review_Pilot` when the same-run final-review artifacts pass their publication gate
+- Google Sheets writes: `00_Today`, `02_Watchlist_Current`, `04_Sector_Leadership`, `05_Market_Breadth` (and the user's own `03_Portfolio` via `run_portfolio_analysis`), plus the opt-in pilot tabs when their same-run artifacts pass their publication gates
 - Telegram message
 - QuantStats tearsheet HTML (under `data/pipeline_runs/.../publish/.../`)
 - Weekly PDF (when enabled)
 
 ## Main modules
 
-- [`domains/publish/delivery_manager.py::PublisherDeliveryManager`](../../src/ai_trading_system/domains/publish/delivery_manager.py) — retry (default `max_attempts=3`, exponential `base_delay_seconds * 2^i`), dedup via SHA-256 of `channel:content_hash[|events:...][|inputs:...]`, delivery log to registry. Channel-specific input hashes allow a changed shadow-evidence artifact to refresh only `google_sheets_dashboard`.
+- [`domains/publish/delivery_manager.py::PublisherDeliveryManager`](../../src/ai_trading_system/domains/publish/delivery_manager.py) — retry (default `max_attempts=3`, exponential `base_delay_seconds * 2^i`), dedup via SHA-256 of `channel:content_hash[|events:...][|inputs:...]`, delivery log to registry. Channel-specific input hashes allow a changed pilot input to refresh only its own channel.
 - [`domains/publish/publish_payloads.py`](../../src/ai_trading_system/domains/publish/publish_payloads.py) — `build_publish_datasets`, `build_publish_metadata`
 - [`domains/publish/decision_bundle.py`](../../src/ai_trading_system/domains/publish/decision_bundle.py) — `build_publish_decision_bundle` (per-symbol decision rationale + telegram digest)
 - [`domains/publish/watchlist_buckets.py`](../../src/ai_trading_system/domains/publish/watchlist_buckets.py) — `assign_watchlist_buckets`, `summarize_buckets`
-- [`domains/publish/dashboard.py`](../../src/ai_trading_system/domains/publish/dashboard.py) — `publish_dashboard_payload`
+- [`domains/publish/channels/today.py`](../../src/ai_trading_system/domains/publish/channels/today.py) — `00_Today` page, its Telegram short form and the registry lookups
+- [`domains/publish/dashboard.py`](../../src/ai_trading_system/domains/publish/dashboard.py) — `publish_dashboard_payload` (`04_Sector_Leadership`, `05_Market_Breadth`, hides retired tabs)
 - [`domains/publish/channels/google_sheets.py`](../../src/ai_trading_system/domains/publish/channels/google_sheets.py) — multiple sheet writers (dashboard, watchlist, publish log, stock scan, sector dashboard)
 - [`domains/publish/channels/google_sheets_manager.py`](../../src/ai_trading_system/domains/publish/channels/google_sheets_manager.py) — OAuth client, env: `GOOGLE_SPREADSHEET_ID`, `GOOGLE_TOKEN_PATH`, `GOOGLE_SHEETS_CREDENTIALS` (legacy)
 - [`domains/publish/channels/telegram.py`](../../src/ai_trading_system/domains/publish/channels/telegram.py) — `TelegramReporter`, env: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, optional `TELEGRAM_CONNECT_TIMEOUT_SECONDS`, `TELEGRAM_READ_TIMEOUT_SECONDS`, `TELEGRAM_WRITE_TIMEOUT_SECONDS`, `TELEGRAM_SEND_ATTEMPTS`
@@ -69,7 +71,7 @@ From [`publish.py:30-61`](../../src/ai_trading_system/pipeline/stages/publish.py
 |---|---|---|
 | `publish_of_record` | yes | `quantstats_dashboard_tearsheet` |
 | `publish_auxiliary` | yes (default for unknown channels) | none by default |
-| `publish_optional` | **no** (recorded in `non_blocking_failures`) | Google Sheets operator tabs: dashboard, final-review pilot, watchlist, portfolio, fundamentals/raw archive if explicitly enabled, investigator, run log |
+| `publish_optional` | **no** (recorded in `non_blocking_failures`) | Google Sheets operator tabs: today, dashboard, watchlist, portfolio, pilots, fundamentals/raw archive if explicitly enabled, run log |
 | `informational` | yes | `telegram_summary`, `weekly_pdf` |
 | `diagnostic` | yes | `local_summary` (used only when `local_publish=true`) |
 
@@ -79,10 +81,9 @@ From [`publish.py:30-61`](../../src/ai_trading_system/pipeline/stages/publish.py
 
 1. Reject `smoke=true`.
 2. Require `rank.ranked_signals`. Build datasets via `build_publish_datasets`. Governed DuckDB rank and stage fields overlay the matching artifact rows, while artifact-only enrichment columns and full-universe `stock_scan` rows remain available to operator views. Rank and fundamentals both emit `watchlist_candidates`; publish resolves `rank.watchlist_candidates` for the daily banner, decision bundle, Telegram digest, and operator watchlist, and resolves `fundamentals.watchlist_candidates` separately for the fundamental lane and summary.
-3. Attach event datasets (snapshot + enrichment + summary), insight datasets (telegram summary + confluence + latest insight), shadow technical-evidence labels/cohorts, and decision bundle.
+3. Attach the `00_Today` page (rank artifacts, `paper_book`, sync freshness, registry lookups) and the decision bundle. Event, insight, investigator and technical-evidence datasets are still attached when research artifacts exist, and are simply empty otherwise.
 4. Compute watchlist buckets; persist `watchlist_buckets.csv`; attach to datasets.
-5. Select channel handlers in `_build_handlers`. `local_publish=true` overrides to a single `local_summary` channel. Google Sheets writes the compact operator workbook, including the visible `investigator` action queue, the visible `fundamental` lane, `07_Shadow_Setups`, `08_Shadow_Performance`, and hidden `_DATA_TECHNICAL_EVIDENCE`. When enabled for a daily shadow run, `09_Final_Review_Pilot` refreshes from the same run's ordered final-review artifact. Generated columns are replaced; operator fields are restored by `(exchange, symbol)` and inactive listing annotations are retained in hidden `_DATA_FINAL_REVIEW_OPERATOR_STATE`. The top panel records run ID/date/status. The shadow setup view keeps fundamental, weekly-gainer, near-high, SMA20, combined-entry, SMA20-break, weekly-stage, and market-stage fields separate. It never treats `UNKNOWN` as false and grants no admission or execution authority. `01_Daily_Report` includes a compact shadow-evidence count section. Its market-breadth snapshot labels the broad-NSE scope and smoothed metrics, shows each source date and age, and calls the min/max normalization `Range Position %` rather than a statistical percentile. Allowed exposure remains numeric with three-decimal allocation precision. The `TOP RANKED` section displays the first 25 ranked rows, using the full-universe `stock_scan` to extend beyond a smaller regime-aware shortlist without changing ranking or execution policy. `quantstats_dashboard_tearsheet` is enabled by default; `weekly_pdf` requires `publish_weekly_pdf=true` and bypasses delivery dedup.
-   Daily-summary trust fields preserve meaningful zero values and map the trust contract's `active_quarantined_symbols` count. The 50DMA/200DMA summary fields accept regime breadth only when its source date exactly matches the report run date; stale regime values remain blank rather than being presented as current.
+5. Select channel handlers in `_build_handlers`. `local_publish=true` overrides to a single `local_summary` channel. Normal publish registers `google_sheets_portfolio`, `google_sheets_today`, `google_sheets_watchlist`, `google_sheets_dashboard` (in that order: the dashboard channel hides retired tabs and reorders last) and `telegram_summary`. Pilot channels register only when their same-run artifacts pass their gates. `quantstats_dashboard_tearsheet` is enabled by default; `weekly_pdf` requires `publish_weekly_pdf=true` and bypasses delivery dedup; `google_sheets_fundamentals` requires `publish_raw_fundamental_sheets=true`.
 6. For each channel: `delivery_manager.deliver(...)` runs idempotency check, then up to `max_attempts=3` retries with exponential backoff, records every attempt in the delivery log, and returns one of `delivered` / `duplicate` / `failed`.
 7. Build `publish_summary` metadata + fundamentals adds.
 8. If any blocking-role channel failed → raise `PublishStageError` with concatenated messages.
@@ -166,23 +167,38 @@ previous sheet intact. If the tab has data beyond K, publication refuses to
 reorder rows so manual annotations cannot silently attach to another symbol.
 Local publishing does not write Sheets.
 
-## Decision tab
+## Today tab
 
-The optional `google_sheets_decision` channel (`publish_optional`) refreshes
-the front `00_Decision` tab from the same verified daily-review pack that gates
-the pilot, plus the rank `dashboard_payload` summary. It is registered only
-when `daily_review_ready` is true and runs after the pilot so it keeps tab
-position 0. It re-ranks and scores nothing: sections keep daily-review
-`priority` order, display caps are 10 Entry-review and 10 Investigate rows, and
-lane agreement is a count of independent memberships. The verdict is `NO NEW
-BUYS` when `new_buys_allowed` is false, `CAUTION` when data trust is not
-`trusted`, the review is not `complete`, or market data is missing, else `GO`.
-The tab is fully generated and holds no operator input; notes stay on
-`00_Daily_Review_Pilot`. Its top summary also renders a read-only Data Sync
-Freshness strip (`domains/publish/sync_freshness.py`) reporting OHLCV/delivery
-lag, Screener symbols synced today / in 72-hour cooldown, `market_intel` event
-age, and universe-refresh age. Its outcome-evidence section reads an optional
-`reports/daily_review_outcomes/queue_scoreboard.csv` produced by
-`python -m ai_trading_system.research.daily_review_outcomes`; when absent the
-tab states that no queue is validated. Source:
-`domains/publish/channels/decision.py`.
+The `google_sheets_today` channel (`publish_optional`) rewrites the generated
+`00_Today` tab, the one page to read each evening. Everything on it is the
+PAPER book, a practice ledger, never the user's real portfolio. Sections in
+order: Health (data date, data trust, core status so far, regime, last
+completed research run with its date or "none yet", sync freshness strip), Paper book
+(equity, return, market return, difference, drawdown, exposure, heat, whether
+new paper entries are allowed and why not), Paper positions (pending exits with
+their reason first, then holds by rank), and Top ranked names (at most 15 by
+`rank_position`, stop level = close - ATR multiple x `atr_pct`/100 x close, the
+multiple read from `config/risk_profiles/core_v1.yaml`, and any pending paper
+order). It reads only rank artifacts, `execute.paper_book`, the sync-freshness
+strip and a read-only registry lookup (`session_runs`, `get_run`); it never
+reads daily review, insight, narrative, events or the decision bundle. The
+Telegram message is the short form of the first three sections plus the top 5
+names, built from the same page data. Source:
+`domains/publish/channels/today.py`.
+
+## Workbook tabs (nothing is deleted)
+
+Visible after a normal publish: `00_Today`, `02_Watchlist_Current`,
+`03_Portfolio`, `04_Sector_Leadership`, `05_Market_Breadth`. Every other tab the
+code used to write (`00_Decision`, `01_Daily_Report`, `Diagnostics`,
+`Model_Feedback`, industry rotation, investigator, fundamental, shadow, Stage-1
+and final-gate tabs, legacy and date-named tabs) is no longer written and is
+hidden with `GoogleSheetsManager.hide_worksheets`. No publish path deletes a
+worksheet. Hiding tolerates missing tabs, never hides the last visible tab, and
+a hiding failure is logged without failing the publish. Tabs read back or typed
+into by the user are never hidden or rewritten by this tidy-up:
+`03_Portfolio` (read by `run_portfolio_analysis`), `00_Daily_Review_Pilot` and
+its `_DATA_DAILY_REVIEW_OPERATOR_STATE`, `09_Final_Review_Pilot` and
+`_DATA_FINAL_REVIEW_OPERATOR_STATE`, `10_Breakout_Pattern_Review`.
+`04_Sector_Leadership` has no same-run research dependency. `05_Market_Breadth`
+shows the breadth snapshot table.

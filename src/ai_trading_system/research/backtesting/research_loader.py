@@ -119,6 +119,7 @@ def load_research_ranked_by_date(
     for ts, group in ranked.groupby("date", sort=True):
         day = ts.date() if hasattr(ts, "date") else pd.to_datetime(ts).date()
         frame = group.drop(columns=["date"]).sort_values("eligible_rank", kind="stable").reset_index(drop=True)
+        frame["rank_position"] = frame.index + 1
         if not frame.empty:
             out[day] = frame
     return out

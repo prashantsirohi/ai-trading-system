@@ -284,7 +284,7 @@ def extract_orchestrator_stages(path: Path = ORCHESTRATOR) -> tuple[list[str], l
         if not isinstance(statement, ast.Assign) or len(statement.targets) != 1:
             continue
         target = statement.targets[0]
-        if not isinstance(target, ast.Name) or target.id not in {"FEATURE_SUBSTAGES", "PIPELINE_ORDER"}:
+        if not isinstance(target, ast.Name) or target.id not in {"FEATURE_SUBSTAGES", "CORE_STAGES", "RESEARCH_STAGES", "PIPELINE_ORDER"}:
             continue
         values[target.id] = _literal_string_list(statement.value, values)
 
@@ -292,8 +292,13 @@ def extract_orchestrator_stages(path: Path = ORCHESTRATOR) -> tuple[list[str], l
     pipeline_order = values.get("PIPELINE_ORDER", [])
     if not feature_substages or not pipeline_order:
         raise ValueError("Could not extract FEATURE_SUBSTAGES and PIPELINE_ORDER")
-    first_feature = pipeline_order.index(feature_substages[0])
-    logical_stages = pipeline_order[:first_feature] + ["features"] + pipeline_order[first_feature + len(feature_substages) :]
+    # Feature substages are not contiguous in PIPELINE_ORDER (some are core, some
+    # research); the logical "features" stage sits where the first one appears.
+    logical_stages: list[str] = []
+    for stage in pipeline_order:
+        name = "features" if stage in feature_substages else stage
+        if name not in logical_stages:
+            logical_stages.append(name)
     return logical_stages, feature_substages, pipeline_order
 
 

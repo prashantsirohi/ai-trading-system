@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
-# Daily shadow routine: run the full production pipeline with the pattern,
+# Daily shadow routine: run the production pipeline with the pattern,
 # routing, opportunity-registry, and fundamental-discovery shadow flags, then
 # verify the shadow session (report-only). One operator command for Day-2+
 # operation of the shadow lanes.
 #
+#   The run has two parts in ONE run id: CORE (prices, features, rank, paper
+#   execution, publish) runs first and counts as done on its own; RESEARCH runs
+#   afterwards only if core succeeded and can fail or be retried alone.
+#
 #   Gate is NON-BLOCKING: a shadow day that does not count never fails this
-#   script. The PRODUCTION pipeline's exit code IS blocking — it is returned
+#   script. The CORE pipeline's exit code IS blocking — it is returned
 #   verbatim, so your normal routine still surfaces real pipeline failures.
+#   A research failure after a successful core does NOT change the exit code;
+#   it is printed in the summary and recorded in the registry (the sync
+#   supervisor reads it from there).
 #
 # Usage:
 #   scripts/run_daily_shadow.sh [--auto-sync] [extra ai-trading-pipeline args...]
@@ -23,6 +30,9 @@
 #   PATTERN_LANE_WORKERS   process-pool workers for the lane scan (default: 4)
 #   AI_ADVISOR_ENABLED     set to 1 to run ai-trading-daily-advisor non-blocking
 #                          after a successful daily_review run (default: 0).
+#   STAGE_SET              set by the sync supervisor only: "research" runs just
+#                          the research stages of the existing RUN_ID (required)
+#                          and exits with the research exit code.
 
 set -uo pipefail
 
@@ -36,6 +46,20 @@ if [[ ! -x "$PY" ]]; then
 fi
 
 export PYTHONPATH="$REPO/src${PYTHONPATH:+:$PYTHONPATH}"
+STAGE_SET="${STAGE_SET:-all}"
+case "$STAGE_SET" in
+  all) ;;
+  research)
+    if [[ -z "${RUN_ID:-}" ]]; then
+      echo "[daily-shadow] STAGE_SET=research requires RUN_ID" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "[daily-shadow] unsupported STAGE_SET=$STAGE_SET (use research or leave unset)" >&2
+    exit 2
+    ;;
+esac
 DO_AUTO_SYNC=0
 if [[ "${AUTO_SYNC:-0}" == "1" ]]; then
   DO_AUTO_SYNC=1
@@ -111,12 +135,53 @@ WORKERS="${PATTERN_LANE_WORKERS:-4}"
 OUT="reports/research/shadow_sessions/$RUN_DATE"
 
 # 3. Single-run lock (portable: mkdir is atomic; flock is absent on macOS).
+#    The owner's PID lives in the lock directory. A lock whose recorded process
+#    is gone is stale and is replaced; a lock without a PID file is stale only
+#    when older than 12 hours. Replacement is serialised through "$LOCK.reap"
+#    so two starters cannot both win.
 LOCK="${TMPDIR:-/tmp}/run_daily_shadow.lock"
-if ! mkdir "$LOCK" 2>/dev/null; then
+lock_is_stale() {
+  local pid
+  if [[ -f "$LOCK/pid" ]]; then
+    pid="$(cat "$LOCK/pid" 2>/dev/null)"
+    [[ "$pid" =~ ^[0-9]+$ ]] && ! kill -0 "$pid" 2>/dev/null
+  else
+    [[ -n "$(find "$LOCK" -maxdepth 0 -mmin +720 2>/dev/null)" ]]
+  fi
+}
+acquire_lock() {
+  if mkdir "$LOCK" 2>/dev/null; then
+    echo "$$" > "$LOCK/pid"
+    return 0
+  fi
+  # A crashed reaper must not block recovery forever.
+  if [[ -n "$(find "$LOCK.reap" -maxdepth 0 -mmin +5 2>/dev/null)" ]]; then
+    rm -rf "$LOCK.reap"
+  fi
+  mkdir "$LOCK.reap" 2>/dev/null || return 1
+  local rc=1
+  if lock_is_stale; then
+    echo "[daily-shadow] removing stale lock (owner gone): $LOCK" >&2
+    rm -rf "$LOCK"
+    if mkdir "$LOCK" 2>/dev/null; then
+      echo "$$" > "$LOCK/pid"
+      rc=0
+    fi
+  fi
+  rm -rf "$LOCK.reap"
+  return "$rc"
+}
+if ! acquire_lock; then
   echo "[daily-shadow] another run is in progress (lock: $LOCK) — aborting" >&2
   exit 1
 fi
-trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+release_lock() {
+  if [[ "$(cat "$LOCK/pid" 2>/dev/null)" == "$$" ]]; then
+    rm -f "$LOCK/pid"
+    rmdir "$LOCK" 2>/dev/null || true
+  fi
+}
+trap release_lock EXIT
 
 echo "[daily-shadow] run_id=$RUN_ID  run_date=$RUN_DATE  workers=$WORKERS  ($RESUME_NOTE)"
 
@@ -140,24 +205,39 @@ if [[ "$DO_AUTO_SYNC" -eq 1 || "$SYNC_ONLY" -eq 1 ]]; then
   fi
 fi
 
-# 4. Full production pipeline + shadow flags. Default --stages, so the
-#    orchestrator auto-injects weekly_stage, pattern_lane_scan, scan_router and
-#    fundamental_discovery before opportunities around the normal
-#    rank/investigator/execute/publish routine.
-# Universe expansion runs separately on the maintenance date. This invocation
-# only reads its checkpoint; existing-universe prices still pass normal DQ.
-UNIVERSE_REFRESH_ENABLED=0 "$PY" -m ai_trading_system.pipeline.orchestrator \
-  --run-id "$RUN_ID" --run-date "$RUN_DATE" \
-  --fundamental-discovery-mode shadow \
-  --opportunity-registry-mode shadow \
-  --final-review-mode shadow \
-  --daily-review-mode shadow \
-  --opportunity-scan-routing-mode shadow \
-  --pattern-lane-scan-mode shadow \
-  --pattern-lane-scan-workers "$WORKERS" \
-  ${PIPELINE_ARGS[@]+"${PIPELINE_ARGS[@]}"}
-PIPELINE_RC=$?
-echo "[daily-shadow] pipeline exit=$PIPELINE_RC"
+# 4. Production pipeline + shadow flags, in two parts under the same run id.
+#    Default --stages, so the orchestrator auto-injects weekly_stage,
+#    pattern_lane_scan, scan_router and fundamental_discovery before
+#    opportunities around the normal rank/investigator/execute/publish routine.
+#    Universe expansion runs separately on the maintenance date. These
+#    invocations only read its checkpoint; existing-universe prices still pass
+#    normal DQ.
+run_pipeline() {
+  UNIVERSE_REFRESH_ENABLED=0 "$PY" -m ai_trading_system.pipeline.orchestrator \
+    --run-id "$RUN_ID" --run-date "$RUN_DATE" --stage-set "$1" \
+    --fundamental-discovery-mode shadow \
+    --opportunity-registry-mode shadow \
+    --final-review-mode shadow \
+    --daily-review-mode shadow \
+    --opportunity-scan-routing-mode shadow \
+    --pattern-lane-scan-mode shadow \
+    --pattern-lane-scan-workers "$WORKERS" \
+    ${PIPELINE_ARGS[@]+"${PIPELINE_ARGS[@]}"}
+}
+CORE_RC=""
+RESEARCH_RC=""
+if [[ "$STAGE_SET" != "research" ]]; then
+  run_pipeline core
+  CORE_RC=$?
+  echo "[daily-shadow] core exit=$CORE_RC"
+fi
+if [[ "$STAGE_SET" == "research" || "$CORE_RC" -eq 0 ]]; then
+  run_pipeline research
+  RESEARCH_RC=$?
+  echo "[daily-shadow] research exit=$RESEARCH_RC"
+fi
+# The advisor needs daily_review, a research output; if core failed use its code.
+if [[ -n "$RESEARCH_RC" ]]; then ADVISOR_RC="$RESEARCH_RC"; else ADVISOR_RC="$CORE_RC"; fi
 
 # 5. Score the shadow session even if the pipeline failed (best-effort,
 #    report-only: no --fail-on-not-counted). A gate error never aborts here.
@@ -167,16 +247,23 @@ echo "[daily-shadow] scoring session gate -> $OUT"
 
 # 6. Structured final summary (parsed from the verdict, if the gate produced one).
 VERDICT="$OUT/session_gate_verdict.json"
-PIPE_STATUS=$([[ "$PIPELINE_RC" -eq 0 ]] && echo SUCCESS || echo FAILED)
+if [[ -z "$CORE_RC" ]]; then CORE_STATUS="not run (research-only invocation)"
+elif [[ "$CORE_RC" -eq 0 ]]; then CORE_STATUS=SUCCESS
+else CORE_STATUS=FAILED; fi
+if [[ -z "$RESEARCH_RC" ]]; then RESEARCH_STATUS="SKIPPED (core failed)"
+elif [[ "$RESEARCH_RC" -eq 0 ]]; then RESEARCH_STATUS=SUCCESS
+else RESEARCH_STATUS=FAILED; fi
 echo "----------------------------------------------------------------"
 echo "Run ID: $RUN_ID"
-echo "Pipeline: $PIPE_STATUS"
+echo "Core: $CORE_STATUS"
+echo "Research: $RESEARCH_STATUS"
 if [[ -f "$VERDICT" ]]; then
   "$PY" - "$VERDICT" <<'PY'
 import json, sys
 v = json.load(open(sys.argv[1]))
 counted = "COUNTED" if v.get("day_counts") else "NOT COUNTED"
 print(f"Shadow session: {counted} (gate {v.get('status')})")
+print(f"Registry: core={v.get('core_status')} research={v.get('research_status')}")
 fails = [c["check_id"] for c in v.get("checks", []) if c.get("status") == "FAIL"]
 if fails:
     print("Failed gates:")
@@ -191,66 +278,16 @@ fi
 echo "----------------------------------------------------------------"
 
 # 6b. Optional non-blocking Daily AI Strategy Advisor (advisory/shadow only).
-#     Runs its own post-run gate and records SKIPPED when PIPELINE_RC != 0.
+#     Runs its own post-run gate and records SKIPPED when ADVISOR_RC != 0.
 if [[ "${AI_ADVISOR_ENABLED:-0}" == "1" ]]; then
-  echo "[daily-shadow] running advisory AI strategy advisor for run_id=$RUN_ID (pipeline_rc=$PIPELINE_RC)"
+  echo "[daily-shadow] running advisory AI strategy advisor for run_id=$RUN_ID (pipeline_rc=$ADVISOR_RC)"
   "$PY" -m ai_trading_system.domains.strategy_agent.cli \
-    --run-id "$RUN_ID" --pipeline-exit-code "$PIPELINE_RC" \
+    --run-id "$RUN_ID" --pipeline-exit-code "$ADVISOR_RC" \
     || echo "[daily-shadow] warning: daily AI advisor failed (non-blocking)" >&2
 fi
 
-# 7. Leave a run-specific human review form; never prompt or overwrite notes.
-# Review minutes cannot be inferred from pipeline duration or the session gate.
-if ! "$PY" - "$OUT" "$RUN_ID" "$RUN_DATE" <<'PY'
-import hashlib
-import sys
-from pathlib import Path
-
-out, run_id, run_date = sys.argv[1:]
-key = hashlib.sha256(run_id.encode()).hexdigest()[:16]
-path = Path(out) / f"operator_review_{key}.md"
-path.parent.mkdir(parents=True, exist_ok=True)
-try:
-    with path.open("x", encoding="utf-8") as handle:
-        handle.write(f"""# M1 operator review
-
-Protocol: m1-operator-baseline-v1
-Run ID: {run_id}
-Requested pipeline session: {run_date}
-Review status: NOT RECORDED
-
-Complete after reviewing the results. Blank means unmeasured, not zero.
-Count five completed reviews on distinct market sessions; retries are not extra sessions.
-Pipeline SUCCESS and shadow COUNTED do not complete this form.
-
-- Actual review date:
-- Verified evidence market session:
-- Screens/tools used:
-- Active review minutes (exclude interruptions):
-- Interruption minutes:
-- Unique listings reviewed (exchange + symbol):
-- Unchanged alert repeats (same entity/reason/evidence, including duplicate channels):
-- Unresolved evidence gaps at end (entity + missing field/source):
-- Unique listings requiring further investigation:
-- Notes / unresolved questions:
-
-Review sequence: source health and position exceptions → new/changed opportunities
-→ continuing watches → entry-review evidence.
-
-Set Review status to COMPLETED only after filling the observations above.
-Do not estimate review time from pipeline timestamps. Record any failed/stale
-source evidence in notes; do not treat requested session as verified freshness.
-""")
-    action = "created"
-except FileExistsError:
-    action = "preserved existing notes"
-print(f"Operator baseline: {path.resolve()} ({action})")
-print("After your review, fill this form for one of five distinct market sessions.")
-PY
-then
-  echo "[daily-shadow] warning: operator review form unavailable; record your review manually" >&2
-fi
-
-# 8. Exit with the PRODUCTION pipeline's code. The shadow gate is advisory and
-#    never turns a successful production run into a failure.
-exit "$PIPELINE_RC"
+# 7. Exit with the CORE code (the research code in research-only mode). The
+#    shadow gate is advisory and never turns a successful production run into a
+#    failure; a research failure after a successful core is reported above.
+if [[ "$STAGE_SET" == "research" ]]; then exit "$RESEARCH_RC"; fi
+exit "$CORE_RC"

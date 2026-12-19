@@ -332,17 +332,19 @@ def test_technical_disagreement_defers_governed_stage2():
     assert result.selected and result.readiness == "DEFER"
 
 
-def test_order_is_readiness_then_score_then_identity_without_overlap_bonus():
+def test_order_is_readiness_then_rank_position_then_identity_without_overlap_bonus():
     a, b, c, d = (sample(s) for s in ("AAA", "BBB", "CCC", "DDD"))
-    a = replace(a, fundamental=None, rank=replace(a.rank, score=50.0))
-    b = replace(b, rank=replace(b.rank, score=40.0))
+    a = replace(a, fundamental=None, rank=replace(a.rank, score=50.0, position=2))
+    b = replace(b, rank=replace(b.rank, score=40.0, position=1))
     c = replace(
-        c, setup=replace(c.setup, state="watchlist"), rank=replace(c.rank, score=99.0)
+        c,
+        setup=replace(c.setup, state="watchlist"),
+        rank=replace(c.rank, score=99.0, position=3),
     )
     d = replace(d, rank=None)
     assert [r.symbol for r in ordered_review_list((c, d, b, a))] == [
-        "AAA",
         "BBB",
+        "AAA",
         "DDD",
         "CCC",
     ]
@@ -353,6 +355,28 @@ def test_order_is_readiness_then_score_then_identity_without_overlap_bonus():
         r.exchange
         for r in ordered_review_list((sample(exchange="NSE"), sample(exchange="BSE")))
     ] == ["BSE", "NSE"]
+
+
+def test_cap_keeps_best_rank_positions_not_alphabetical_for_tied_scores():
+    rows = [
+        replace(
+            sample(f"S{i:02d}"),
+            rank=RankEvidence(stamp(symbol=f"S{i:02d}"), 100.0, 20 - i),
+        )
+        for i in range(20)
+    ]
+    ordered = ordered_review_list(rows)
+    assert POLICY.max_review_rows == 15 and len(ordered) == 15
+    assert [r.rank_position for r in ordered] == list(range(1, 16))
+    assert ordered[0].symbol == "S19" and "S00" not in {r.symbol for r in ordered}
+
+
+def test_missing_rank_position_sorts_last_and_is_not_invented():
+    ranked = replace(sample("ZZZ"), rank=RankEvidence(stamp(symbol="ZZZ"), 10.0, 5))
+    unranked = sample("AAA")
+    ordered = ordered_review_list((unranked, ranked))
+    assert [r.symbol for r in ordered] == ["ZZZ", "AAA"]
+    assert ordered[1].rank_position is None
 
 
 def test_duplicate_and_mixed_session_batches_rejected():
@@ -376,7 +400,7 @@ def test_policy_is_frozen_and_content_bound():
         POLICY.min_close = 0
     assert POLICY.content_hash != replace(POLICY, min_close=21.0).content_hash
     assert (
-        json.loads(json.dumps(asdict(POLICY)))["version"] == "stage-universe-review-v1"
+        json.loads(json.dumps(asdict(POLICY)))["version"] == "stage-universe-review-v2"
     )
 
 

@@ -152,3 +152,30 @@ def test_write_session_gate_artifacts(tmp_path) -> None:
     assert {p.name for p in paths} == {"session_gate_verdict.json", "session_gate_checks.csv", "session_gate.md"}
     verdict = json.loads((tmp_path / "out" / "session_gate_verdict.json").read_text())
     assert verdict["day_counts"] is True
+
+
+def test_gate_cli_reports_core_and_research_separately(tmp_path, monkeypatch):
+    import json
+
+    from ai_trading_system.interfaces.cli import check_shadow_session_gate
+    from ai_trading_system.pipeline.registry import RegistryStore
+
+    repo = tmp_path / "repo"
+    (repo / "src" / "ai_trading_system").mkdir(parents=True)
+    (repo / "pyproject.toml").write_text("[project]\nname='ai-trading-system'\n", encoding="utf-8")
+    monkeypatch.setenv("DATA_ROOT", str(tmp_path / "data"))
+    registry = RegistryStore(repo, db_path=tmp_path / "data" / "control_plane.duckdb")
+    registry.create_run(
+        "run-g", "daily_pipeline", "2026-11-27",
+        metadata={"expected_core_stages": ["rank"], "expected_research_stages": ["pattern_lane_scan"], "params": {}},
+    )
+    registry.finish_stage(registry.start_stage("run-g", "rank", 1), status="completed")
+    registry.finish_stage(registry.start_stage("run-g", "pattern_lane_scan", 1), status="failed")
+
+    out = tmp_path / "out"
+    payload = check_shadow_session_gate.run(run_id="run-g", project_root=repo, output_root=out)
+    assert (payload["core_status"], payload["research_status"]) == ("completed", "failed")
+    assert payload["checks"][0]["check_id"] == "lane_stage_completed"  # existing check ids unchanged
+    verdict = json.loads((out / "session_gate_verdict.json").read_text())
+    assert (verdict["core_status"], verdict["research_status"]) == ("completed", "failed")
+    assert verdict["day_counts"] is False and verdict["run_id"] == "run-g"

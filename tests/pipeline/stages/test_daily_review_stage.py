@@ -183,7 +183,6 @@ def test_disabled_stage_and_normalized_order(review_context):
     orchestrator = object.__new__(PipelineOrchestrator)
     orchestrator._fundamental_scores_available = lambda _: False
     stages = orchestrator._normalize_stage_names(None, daily_review_mode="shadow")
-    assert (
-        stages.index("execute") < stages.index("daily_review") < stages.index("publish")
-    )
+    # Core (including execute and publish) completes before research (including daily_review).
+    assert stages.index("execute") < stages.index("publish") < stages.index("daily_review")
     assert "daily_review" not in orchestrator._normalize_stage_names(None)

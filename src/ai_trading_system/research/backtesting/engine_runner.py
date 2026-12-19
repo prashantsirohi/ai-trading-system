@@ -1,8 +1,8 @@
 """Per-bar engine-driven backtest.
 
-Consumes the same data shape paper trading sees (one ranked DataFrame per date),
-runs ``TradingRuleEngine.generate_order_intents`` against an in-memory portfolio,
-and records full trade rows with ``entry_reason``, ``exit_reason``, ``stop_price``,
+Consumes the same data shape paper trading sees (one ranked DataFrame per date)
+and drives the shared pure session step (``domains.execution.paper_engine.step``):
+orders fill at the next bar's open, stops rest intraday. Records full trade rows with ``entry_reason``, ``exit_reason``, ``stop_price``,
 ``rank_at_entry``, ``rank_at_exit``, ``score_at_entry``, ``score_at_exit``, etc.
 
 Intentionally does **not** import from ``rank_backtester.py`` — that legacy module
@@ -12,22 +12,21 @@ shared with paper trading.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
-from typing import Iterable, Mapping
+from typing import Mapping
 
 import pandas as pd
 
-from ai_trading_system.domains.risk import (
-    PortfolioSnapshot,
-    PositionSnapshot,
-    RiskPolicyConfig,
-    TradingRuleEngine,
-)
+from ai_trading_system.domains.execution.paper_engine import Bar, Book, step
+from ai_trading_system.domains.risk import RiskPolicyConfig
 from ai_trading_system.domains.risk.adapters import (
     candidate_from_row,
     market_from_row,
+    rank_from_row,
 )
+
+ENGINE_VERSION = "paper-engine-v1"
 
 
 @dataclass
@@ -61,6 +60,7 @@ class BacktestResult:
     trades: list[BacktestTrade] = field(default_factory=list)
     equity_curve: list[dict] = field(default_factory=list)
     config_name: str = ""
+    engine_version: str = ENGINE_VERSION
 
     def to_trades_df(self) -> pd.DataFrame:
         if not self.trades:
@@ -74,20 +74,24 @@ class BacktestResult:
 
 
 class EngineBacktestRunner:
-    """Walk per-date ranked snapshots through the shared engine.
+    """Walk per-date ranked snapshots through the shared paper engine.
 
     Inputs
     ------
     ranked_by_date : dict[date, pd.DataFrame]
-        One ranked DataFrame per trading day. Same schema paper trading consumes
-        (columns: symbol_id, exchange, close, composite_score, eligible_rank,
-        is_stage2_uptrend, sector_name, sector_strength_score, sma_20, sma_50,
-        sma_200, sma_11, atr_14, volume_ratio_20, swing_low_20, ...).
+        One ranked DataFrame per trading day, best rank first, with
+        ``rank_position`` (1-based) plus symbol_id, exchange, close,
+        composite_score, is_stage2_uptrend, sector_name, sma_*, atr_14, ...
+        ``open``/``high``/``low`` are used when present, else the close.
+    bars_by_date : optional dict[date, dict[symbol, Bar]]
+        Explicit bars (e.g. to carry ``split_ratio``); they override the row values.
+    candidates_by_date : optional dict[date, pd.DataFrame]
+        Entry shortlist per date (e.g. a regime-filtered frame). Bars, markets,
+        exit ranks and scores always come from the full ``ranked_by_date`` frame,
+        so held names that leave the shortlist can still be sold.
     risk_config : RiskPolicyConfig
-        Same config object paper trading uses.
-    starting_equity : float
-        Portfolio equity at t=0. Cash-tracking is approximate (no compounding of
-        unrealized P&L into sizing decisions within the loop).
+        Same config object paper trading uses. ``commission_bps + slippage_bps``
+        replace its ``cost_bps_per_side``.
     """
 
     def __init__(
@@ -99,207 +103,119 @@ class EngineBacktestRunner:
         slippage_bps: float = 20.0,
         risk_config_by_date: Mapping[date, RiskPolicyConfig] | None = None,
     ):
-        self.risk_config = risk_config
+        self.cost_bps = float(commission_bps) + float(slippage_bps)
+        self.risk_config = replace(risk_config, cost_bps_per_side=self.cost_bps)
         self.starting_equity = float(starting_equity)
         self.commission_bps = float(commission_bps)
         self.slippage_bps = float(slippage_bps)
-        self.engine = TradingRuleEngine(risk_config)
-        self.risk_config_by_date = dict(risk_config_by_date or {})
+        self.risk_config_by_date = {
+            d: replace(c, cost_bps_per_side=self.cost_bps)
+            for d, c in (risk_config_by_date or {}).items()
+        }
 
     def run(
         self,
         ranked_by_date: Mapping[date, pd.DataFrame],
+        bars_by_date: Mapping[date, Mapping[str, Bar]] | None = None,
+        candidates_by_date: Mapping[date, pd.DataFrame] | None = None,
     ) -> BacktestResult:
         result = BacktestResult(config_name=self.risk_config.name)
         if not ranked_by_date:
             return result
 
-        positions: dict[str, PositionSnapshot] = {}
-        # Maintain a "rank threshold streak" counter per held symbol.
-        rank_streak: dict[str, int] = {}
-        score_streak: dict[str, int] = {}
-        # Track open BacktestTrade rows so we can close them on exit.
-        open_trades: dict[str, BacktestTrade] = {}
-        latest_close_by_symbol: dict[str, float] = {}
-
-        sorted_dates = sorted(ranked_by_date.keys())
+        book = Book.new(self.starting_equity)
+        open_trades: dict[tuple[str, str], BacktestTrade] = {}
+        dates = sorted(ranked_by_date)
+        index_of = {d: i for i, d in enumerate(dates)}
         equity = self.starting_equity
 
-        for bar_date in sorted_dates:
-            active_config = self.risk_config_by_date.get(bar_date, self.risk_config)
-            if active_config is not self.engine.config:
-                self.engine = TradingRuleEngine(active_config)
+        for bar_date in dates:
+            config = self.risk_config_by_date.get(bar_date, self.risk_config)
             ranked = ranked_by_date[bar_date]
             rows = ranked.to_dict(orient="records") if ranked is not None and not ranked.empty else []
-            row_by_symbol = {str(r.get("symbol_id")): r for r in rows if r.get("symbol_id")}
+            rows = [r for r in rows if r.get("symbol_id")]
+            row_by_symbol = {str(r["symbol_id"]): r for r in rows}
+            bars = {sid: _bar_from_row(r) for sid, r in row_by_symbol.items()}
+            bars.update((bars_by_date or {}).get(bar_date, {}))
+            markets = {sid: market_from_row(r, as_of=bar_date) for sid, r in row_by_symbol.items()}
+            ranks = {sid: rank_from_row(r) for sid, r in row_by_symbol.items()}
+            if candidates_by_date is None:
+                cand_rows = rows
+            else:
+                shortlist = candidates_by_date.get(bar_date)
+                cand_rows = [] if shortlist is None or shortlist.empty else shortlist.to_dict(orient="records")
 
-            # ---- update streaks for every held symbol BEFORE engine call.
-            for symbol_id, position in list(positions.items()):
-                row = row_by_symbol.get(symbol_id)
-                if row is None:
-                    rank_streak[symbol_id] = rank_streak.get(symbol_id, 0) + 1
-                    score_streak[symbol_id] = score_streak.get(symbol_id, 0) + 1
-                else:
-                    rank_val = int(row.get("eligible_rank") or row.get("rank") or 0)
-                    score_val = float(
-                        row.get("composite_score_adjusted") or row.get("composite_score") or 0.0
-                    )
-                    rank_streak[symbol_id] = (
-                        rank_streak.get(symbol_id, 0) + 1
-                        if rank_val > active_config.exit.max_hold_rank
-                        else 0
-                    )
-                    score_streak[symbol_id] = (
-                        score_streak.get(symbol_id, 0) + 1
-                        if score_val < active_config.exit.min_hold_score
-                        else 0
-                    )
-
-                # Replace position snapshot with refreshed bars_held + streak.
-                refreshed = PositionSnapshot(
-                    symbol_id=position.symbol_id,
-                    exchange=position.exchange,
-                    entry_date=position.entry_date,
-                    entry_price=position.entry_price,
-                    shares=position.shares,
-                    sector=position.sector,
-                    stop_price=position.stop_price,
-                    stop_method=position.stop_method,
-                    rank_at_entry=position.rank_at_entry,
-                    score_at_entry=position.score_at_entry,
-                    bars_held=position.bars_held + 1,
-                    rank_above_threshold_streak=rank_streak[symbol_id],
-                    score_below_threshold_streak=score_streak[symbol_id],
-                )
-                positions[symbol_id] = refreshed
-
-            # ---- build candidates + markets.
-            candidates = [candidate_from_row(r) for r in rows]
-            market_by_symbol = {}
-            for r in rows:
-                sid = str(r.get("symbol_id") or "")
-                if sid:
-                    market_by_symbol[sid] = market_from_row(r, as_of=bar_date)
-                    latest_close_by_symbol[sid] = market_by_symbol[sid].close
-
-            # For held symbols that fell off ranked: synthesize a minimal market.
-            for symbol_id in positions:
-                if symbol_id in market_by_symbol:
-                    continue
-                # Without ranked data, we have to skip exit evaluation this bar.
-                # The next bar with ranked data will pick it up.
-                pass
-
-            portfolio = _build_portfolio(positions, equity)
-            intents = self.engine.generate_order_intents(candidates, market_by_symbol, portfolio)
-
-            # ---- apply intents.
-            for intent in intents:
-                if intent.intent_kind == "exit":
-                    position = positions.pop(intent.symbol_id, None)
-                    if position is None:
-                        continue
-                    rank_streak.pop(intent.symbol_id, None)
-                    score_streak.pop(intent.symbol_id, None)
-                    market = market_by_symbol.get(intent.symbol_id)
-                    raw_exit_price = _exit_fill_price(intent, position, market)
-                    # Sell fill suffers slippage (executes below quote).
-                    exit_price = raw_exit_price * (1.0 - self.slippage_bps / 10_000.0)
-                    trade = open_trades.pop(intent.symbol_id, None)
-                    if trade is not None:
-                        trade.exit_date = bar_date
-                        trade.exit_price = exit_price
-                        trade.exit_reason = intent.reason
-                        trade.bars_held = position.bars_held
-                        trade.dma_exit_line = intent.metadata.get("stop_line")
-                        latest = row_by_symbol.get(intent.symbol_id, {})
-                        trade.rank_at_exit = (
-                            int(latest.get("eligible_rank") or latest.get("rank") or 0)
-                            if latest
-                            else None
-                        )
-                        trade.score_at_exit = (
-                            float(latest.get("composite_score") or 0.0) if latest else None
-                        )
-                        gross_pnl = (exit_price - trade.entry_price) * trade.shares
-                        commission = (
-                            (trade.entry_price + exit_price)
-                            * trade.shares
-                            * (self.commission_bps / 10_000.0)
-                        )
-                        trade.pnl = gross_pnl - commission
-                        if trade.entry_price > 0:
-                            trade.pnl_pct = trade.pnl / (trade.entry_price * trade.shares)
-                        equity += trade.pnl
-                        result.trades.append(trade)
-                else:  # entry
-                    market = market_by_symbol.get(intent.symbol_id)
-                    if market is None:
-                        continue
-                    sector = str(intent.metadata.get("sector") or "")
-                    # Buy fill suffers slippage (executes above quote).
-                    fill_price = market.close * (1.0 + self.slippage_bps / 10_000.0)
-                    new_pos = PositionSnapshot(
-                        symbol_id=intent.symbol_id,
-                        exchange=intent.exchange,
+            out = step(
+                book,
+                bar_date,
+                bars,
+                [candidate_from_row(r) for r in cand_rows],
+                {sid: rk for sid, rk in ranks.items() if rk > 0},
+                markets,
+                config,
+                scores={sid: candidate_from_row(r).composite_score for sid, r in row_by_symbol.items()},
+            )
+            exit_orders = {(o.exchange, o.symbol): o for o in book.pending if o.side == "SELL"}
+            entry_orders = {(o.exchange, o.symbol): o for o in book.pending if o.side == "BUY"}
+            for fill in out.fills:
+                key = (fill.exchange, fill.symbol)
+                if fill.side == "BUY":
+                    order = entry_orders[key]
+                    open_trades[key] = BacktestTrade(
+                        symbol_id=fill.symbol,
+                        exchange=fill.exchange,
                         entry_date=bar_date,
-                        entry_price=fill_price,
-                        shares=intent.quantity,
-                        sector=sector,
-                        stop_price=intent.metadata.get("initial_stop"),
-                        stop_method=intent.metadata.get("stop_method"),
-                        rank_at_entry=intent.metadata.get("rank_at_entry"),
-                        score_at_entry=intent.metadata.get("score_at_entry"),
-                        bars_held=0,
+                        entry_price=fill.price,
+                        entry_reason=fill.reason,
+                        stop_price=fill.stop_price,
+                        stop_method=order.metadata.get("stop_method"),
+                        rank_at_entry=order.rank,
+                        score_at_entry=order.score,
+                        sector=order.sector,
+                        shares=fill.shares,
                     )
-                    positions[intent.symbol_id] = new_pos
-                    rank_streak[intent.symbol_id] = 0
-                    score_streak[intent.symbol_id] = 0
-                    open_trades[intent.symbol_id] = BacktestTrade(
-                        symbol_id=new_pos.symbol_id,
-                        exchange=new_pos.exchange,
-                        entry_date=bar_date,
-                        entry_price=new_pos.entry_price,
-                        entry_reason=intent.reason,
-                        stop_price=new_pos.stop_price,
-                        stop_method=new_pos.stop_method,
-                        rank_at_entry=new_pos.rank_at_entry,
-                        score_at_entry=new_pos.score_at_entry,
-                        sector=new_pos.sector,
-                        shares=new_pos.shares,
+                elif fill.side == "SELL":
+                    trade = open_trades.pop(key)
+                    order = exit_orders.get(key)
+                    row = row_by_symbol.get(fill.symbol)
+                    trade.exit_date = bar_date
+                    trade.exit_price = fill.price
+                    trade.exit_reason = fill.reason
+                    trade.bars_held = index_of[bar_date] - index_of[trade.entry_date]
+                    trade.dma_exit_line = (
+                        order.metadata.get("stop_line") if order is not None else trade.stop_price
                     )
+                    trade.rank_at_exit = (rank_from_row(row) or None) if row is not None else None
+                    trade.score_at_exit = float(row.get("composite_score") or 0.0) if row is not None else None
+                    trade.pnl = fill.pnl
+                    if trade.entry_price > 0:
+                        trade.pnl_pct = trade.pnl / (trade.entry_price * trade.shares)
+                    result.trades.append(trade)
+                else:  # SPLIT: the position now carries the new share count / basis
+                    pos = out.book.positions.get(key)
+                    trade = open_trades[key]
+                    if pos is None:
+                        del open_trades[key]
+                        continue
+                    trade.shares, trade.entry_price, trade.stop_price = pos.shares, pos.entry_price, pos.stop_price
 
+            book = out.book
+            equity = out.equity
             result.equity_curve.append(
-                {
-                    "date": bar_date,
-                    "equity": equity,
-                    "open_positions": len(positions),
-                }
+                {"date": bar_date, "equity": equity, "open_positions": len(book.positions)}
             )
 
-        # ---- close any still-open trades at the last bar (mark-to-market).
-        for symbol_id, trade in open_trades.items():
-            position = positions.get(symbol_id)
-            if position is None:
-                continue
-            trade.exit_date = sorted_dates[-1]
-            raw_exit = latest_close_by_symbol.get(symbol_id, position.entry_price)
-            trade.exit_price = raw_exit * (1.0 - self.slippage_bps / 10_000.0)
+        # ---- mark still-open trades to market at the last close, paying the exit cost.
+        last = dates[-1]
+        for key, trade in open_trades.items():
+            close = book.last_prices[key]
+            trade.exit_date = last
+            trade.exit_price = close * (1.0 - self.cost_bps / 10_000.0)
             trade.exit_reason = "backtest_end"
-            trade.bars_held = position.bars_held
-            gross_pnl = (trade.exit_price - trade.entry_price) * trade.shares
-            commission = (
-                (trade.entry_price + trade.exit_price)
-                * trade.shares
-                * (self.commission_bps / 10_000.0)
-            )
-            trade.pnl = gross_pnl - commission
-            trade.pnl_pct = (
-                trade.pnl / (trade.entry_price * trade.shares)
-                if trade.entry_price > 0
-                else 0.0
-            )
-            equity += trade.pnl
+            trade.bars_held = index_of[last] - index_of[trade.entry_date]
+            trade.pnl = (trade.exit_price - trade.entry_price) * trade.shares
+            trade.pnl_pct = trade.pnl / (trade.entry_price * trade.shares) if trade.entry_price > 0 else 0.0
+            equity -= (close - trade.exit_price) * trade.shares
             result.trades.append(trade)
 
         if result.equity_curve:
@@ -308,33 +224,11 @@ class EngineBacktestRunner:
         return result
 
 
-def _exit_fill_price(intent, position: PositionSnapshot, market) -> float:
-    """Fill price for an exit. Hard-stop fills at stop, or open on gap-down."""
-    if market is None:
-        return position.entry_price
-    if intent.reason == "hard_stop" and position.stop_price is not None:
-        # Gap-down: bar opens below stop → fill at open (worse than stop).
-        if market.open is not None and market.open < position.stop_price:
-            return float(market.open)
-        return float(position.stop_price)
-    return float(market.close)
+def _bar_from_row(row: Mapping) -> Bar:
+    close = float(row.get("close") or 0.0)
 
+    def price(key: str) -> float:
+        value = row.get(key)
+        return close if value is None or value != value else float(value)
 
-def _build_portfolio(positions: dict[str, PositionSnapshot], equity: float) -> PortfolioSnapshot:
-    pos_tuple = tuple(positions.values())
-    sector_exposure: dict[str, float] = {}
-    if equity > 0:
-        for p in pos_tuple:
-            if not p.sector:
-                continue
-            sector_exposure[p.sector] = (
-                sector_exposure.get(p.sector, 0.0)
-                + (p.entry_price * p.shares) / equity
-            )
-    invested = sum(p.entry_price * p.shares for p in pos_tuple)
-    return PortfolioSnapshot(
-        cash=max(equity - invested, 0.0),
-        equity=equity,
-        positions=pos_tuple,
-        sector_exposure=sector_exposure,
-    )
+    return Bar(open=price("open"), high=price("high"), low=price("low"), close=close)
