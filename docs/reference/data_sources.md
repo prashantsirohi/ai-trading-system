@@ -29,6 +29,16 @@
 - **Failure behavior:** Each URL returning 404 is skipped (`nse.py:78-79`); any other exception is caught and logged, returning an empty `DataFrame` (`nse.py:89-91`). Ingest stage downstream then escalates to Dhan / yfinance fallback per `IngestOrchestrationService`.
 - **Used by stage(s):** `ingest`.
 
+## Source: NSE Bhavcopy MCP (opt-in backup & validation)
+
+- **Modules:** `src/ai_trading_system/domains/ingest/providers/nse_mcp.py` (`NSEMCPClient`) and `src/ai_trading_system/domains/ingest/nse_mcp_validator.py`.
+- **Role:** read-only OHLCV cross-validation and **opt-in** backup fallback when official NSE bhavcopy archives are missing. Does **not** replace NSE bhavcopy as source-of-record.
+- **Endpoint or input:** `https://mcp.nseindia.in/bhavcopy/cm/mcp` (override via `NSE_MCP_BHAVCOPY_URL`) using Streamable HTTP transport via the installed official `mcp` Python SDK.
+- **Auth:** None (public endpoint, no API key).
+- **Capabilities & limits:** ~5-year in-memory cache (`cache_from` / `cache_to`), max 50 symbols per `get_bulk_quote` batch (latest cached date only), per-symbol `get_stock_history` (max 3 months per chunk) for historical dates, corporate actions, and index snapshots. Does **not** expose delivery quantity/percentage (`deliveryQty` is returned as 0).
+- **Failure behavior:** Raises `NSEMCPClientError` on tool error flags, empty/invalid JSON, or exhausted retries. In `daily_update_runner.py`, fallback is disabled by default unless `NSE_ALLOW_MCP_FALLBACK=1` (or `nse_allow_mcp_fallback=True`); fallback failures log a warning and leave missing dates for `yfinance` (if enabled) or quarantine.
+- **Used by stage(s):** Standalone read-only CLI (`ai_trading_system.domains.ingest.nse_mcp_validator`); opt-in `ingest` fallback with `provider='nse_mcp'` and `validation_status='trusted_fallback'`.
+
 ## Source: NSE delivery (source-of-record for delivery data)
 
 - **Module:** `src/ai_trading_system/domains/ingest/delivery.py` (`DeliveryCollector`)

@@ -1104,7 +1104,7 @@ def load_data_trust_summary(
     latest_provider_stats = provider_counts_by_date.get(latest_trade_key or "", {})
     latest_total = sum(latest_provider_stats.values())
     latest_primary = int(latest_provider_stats.get("nse_bhavcopy", 0))
-    latest_fallback = int(latest_provider_stats.get("yfinance", 0))
+    latest_fallback = int(latest_provider_stats.get("yfinance", 0)) + int(latest_provider_stats.get("nse_mcp", 0))
     latest_unknown = int(latest_provider_stats.get("unknown", 0))
     fallback_ratio_latest = (latest_fallback / latest_total) if latest_total else 0.0
     primary_ratio_latest = (latest_primary / latest_total) if latest_total else 0.0

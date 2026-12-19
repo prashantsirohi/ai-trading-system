@@ -63,6 +63,8 @@ defaults are used.
 | `EXECUTION_API_KEY` | optional on loopback; required for non-loopback binds | [`ui/execution_api/routes/_deps.py:31`](../../src/ai_trading_system/ui/execution_api/routes/_deps.py) | internal local proxy handshake | **secret for deployments**. The CLI supplies an internal development handshake only when bound to loopback; non-loopback startup fails closed if blank. Client header: `x-api-key`. |
 | `SCREENER_USERNAME` | fundamentals and J-curve screen export | [`domains/fundamentals/screener_client.py`](../../src/ai_trading_system/domains/fundamentals/screener_client.py) | — | Used only by explicit authenticated download commands; overridable by constructor argument. |
 | `SCREENER_PASSWORD` | fundamentals and J-curve screen export | same | — | secret; not required when `seed-screener --screen-export` is supplied |
+| `NSE_MCP_BHAVCOPY_URL` | optional | [`domains/ingest/providers/nse_mcp.py`](../../src/ai_trading_system/domains/ingest/providers/nse_mcp.py) | `https://mcp.nseindia.in/bhavcopy/cm/mcp` | Public Streamable HTTP endpoint for read-only cross-validation and opt-in backup fallback. |
+| `NSE_ALLOW_MCP_FALLBACK` | optional | [`domains/ingest/daily_update_runner.py`](../../src/ai_trading_system/domains/ingest/daily_update_runner.py) | `0` | Set to `1`/`true`/`yes` to allow `nse_mcp` fallback when official NSE bhavcopy archives are missing (before `yfinance`). |
 
 ## Phase 4A read-only API
 

@@ -123,6 +123,14 @@ Backup retention dry-run (never deletes; scopes only to `bse-bhavcopy-*`, `unive
 PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.ingest.backup_retention
 ```
 
+NSE Bhavcopy MCP status, read-only OHLCV cross-validation, and dry-run backup preview:
+
+```bash
+PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.ingest.nse_mcp_validator status
+PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.ingest.nse_mcp_validator validate --db "$DATA_ROOT/ohlcv.duckdb" --sample 50
+PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.ingest.nse_mcp_validator backup-preview --date 2026-12-18 --symbols RELIANCE,TCS
+```
+
 Unified BSE-only new-symbol onboarding (preview, then apply):
 
 ```bash

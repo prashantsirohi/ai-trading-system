@@ -899,6 +899,68 @@ def _fetch_yfinance_rows(
     )
 
 
+def _resolve_nse_mcp_fallback(override: bool | None) -> bool:
+    if override is not None:
+        return bool(override)
+    return os.getenv("NSE_ALLOW_MCP_FALLBACK", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _fetch_nse_mcp_rows(
+    *,
+    symbol_rows: list[dict],
+    trade_dates: list[str],
+    batch_size: int = 50,
+    client=None,
+) -> pd.DataFrame:
+    if not symbol_rows or not trade_dates:
+        return pd.DataFrame()
+    from ai_trading_system.domains.ingest.providers.nse_mcp import NSEMCPClient, NSEMCPClientError
+    from ai_trading_system.domains.ingest.validation import validate_ohlcv_frame
+
+    mcp_client = client or NSEMCPClient()
+    symbol_lookup = {
+        str(row.get("symbol_id", "")).strip().upper(): row
+        for row in symbol_rows
+        if row.get("symbol_id")
+    }
+    target_symbols = list(symbol_lookup.keys())
+    if not target_symbols:
+        return pd.DataFrame()
+
+    frames: list[pd.DataFrame] = []
+    for trade_date in trade_dates:
+        try:
+            df = mcp_client.get_bhavcopy_backup(
+                target_symbols,
+                trade_date=trade_date,
+                batch_size=max(1, min(int(batch_size), 50)),
+            )
+        except NSEMCPClientError as exc:
+            logger.warning("NSE MCP backup fetch failed for %s: %s", trade_date, exc)
+            continue
+        if df.empty:
+            continue
+        frame = df.copy()
+        frame["security_id"] = frame["symbol_id"].map(
+            lambda sym: symbol_lookup.get(str(sym).upper(), {}).get("security_id")
+        )
+        frame = frame.dropna(subset=["security_id"])
+        if frame.empty:
+            continue
+        frame["volume"] = pd.to_numeric(frame["volume"], errors="coerce").fillna(0).astype("int64")
+        frame = validate_ohlcv_frame(
+            frame[["symbol_id", "security_id", "exchange", "timestamp", "open", "high", "low", "close", "volume"]],
+            source_label="nse_mcp_fallback",
+        )
+        frames.append(frame)
+
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True).drop_duplicates(
+        subset=["symbol_id", "exchange", "timestamp"], keep="last"
+    )
+
+
 def _run_nse_yfinance_daily_update(
     *,
     collector: DhanCollector,
@@ -909,6 +971,7 @@ def _run_nse_yfinance_daily_update(
     days_history: int = 7,
     stale_missing_symbol_grace_days: int = 3,
     nse_allow_yfinance_fallback: bool = False,
+    nse_allow_mcp_fallback: bool | None = None,
 ) -> dict:
     symbols = collector.get_symbols_from_masterdb(exchanges=["NSE"])
     symbol_master = SymbolMaster.from_masterdb(collector.masterdb_path)
@@ -1036,9 +1099,29 @@ def _run_nse_yfinance_daily_update(
         nse_rows["repair_batch_id"] = None
 
     all_rows = nse_rows.copy() if not nse_rows.empty else pd.DataFrame()
+    nse_mcp_dates: list[str] = []
+    remaining_missing_dates = list(missing_dates)
+    if remaining_missing_dates and _resolve_nse_mcp_fallback(nse_allow_mcp_fallback):
+        mcp_rows = _fetch_nse_mcp_rows(
+            symbol_rows=symbols,
+            trade_dates=remaining_missing_dates,
+            batch_size=min(batch_size, 50),
+        )
+        if not mcp_rows.empty:
+            mcp_rows["provider"] = "nse_mcp"
+            mcp_rows["provider_priority"] = 2
+            mcp_rows["validation_status"] = "trusted_fallback"
+            mcp_rows["validated_against"] = "nse_bhavcopy_missing"
+            mcp_rows["ingest_run_id"] = run_id
+            mcp_rows["repair_batch_id"] = None
+            nse_mcp_dates = sorted(mcp_rows["timestamp"].dt.date.astype(str).unique().tolist())
+            all_rows = mcp_rows if all_rows.empty else pd.concat([all_rows, mcp_rows], ignore_index=True)
+            covered = set(nse_mcp_dates)
+            remaining_missing_dates = [d for d in remaining_missing_dates if d not in covered]
+
     yfinance_dates: list[str] = []
-    if missing_dates and bool(nse_allow_yfinance_fallback):
-        yfinance_rows = _fetch_yfinance_rows(symbol_rows=symbols, trade_dates=missing_dates, batch_size=max(25, min(batch_size, 100)))
+    if remaining_missing_dates and bool(nse_allow_yfinance_fallback):
+        yfinance_rows = _fetch_yfinance_rows(symbol_rows=symbols, trade_dates=remaining_missing_dates, batch_size=max(25, min(batch_size, 100)))
         if not yfinance_rows.empty:
             yfinance_rows["provider"] = "yfinance"
             yfinance_rows["provider_priority"] = 2
@@ -1224,6 +1307,8 @@ def _run_nse_yfinance_daily_update(
     providers_used = []
     if nse_dates:
         providers_used.append("nse_bhavcopy")
+    if nse_mcp_dates:
+        providers_used.append("nse_mcp")
     if yfinance_dates:
         providers_used.append("yfinance")
 
@@ -1236,6 +1321,7 @@ def _run_nse_yfinance_daily_update(
         "providers_used": providers_used,
         "provider_counts_by_date": provider_counts_by_date,
         "nse_bhavcopy_dates": nse_dates,
+        "nse_mcp_dates": nse_mcp_dates,
         "yfinance_fallback_dates": yfinance_dates,
         "unresolved_dates": unresolved_dates,
         "unresolved_dates_all": unresolved_dates_all,
@@ -1491,6 +1577,7 @@ def run(
     target_end_date: str | None = None,
     stale_missing_symbol_grace_days: int = 3,
     nse_allow_yfinance_fallback: bool = False,
+    nse_allow_mcp_fallback: bool | None = None,
     include_bse: bool = False,
     feature_progress_callback: Optional[Callable[[dict], None]] = None,
 ):
@@ -1648,6 +1735,7 @@ def run(
                 run_id=run_id,
                 stale_missing_symbol_grace_days=stale_missing_symbol_grace_days,
                 nse_allow_yfinance_fallback=bool(nse_allow_yfinance_fallback),
+                nse_allow_mcp_fallback=nse_allow_mcp_fallback,
             )
             if include_bse and data_domain == "operational":
                 effective_target = str(
