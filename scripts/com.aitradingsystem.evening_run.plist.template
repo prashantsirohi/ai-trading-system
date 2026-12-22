@@ -4,7 +4,7 @@
 <dict>
   <key>Label</key>
   <string>com.aitradingsystem.evening_run</string>
-  <key>ProgramArguments</key>
+__DAEMON_USER_BLOCK__  <key>ProgramArguments</key>
   <array>
     <string>__REPO_ROOT__/.venv/bin/python</string>
     <string>-m</string>
@@ -23,7 +23,7 @@
   <string>__REPO_ROOT__</string>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key>
+__DAEMON_ENV_BLOCK__    <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     <key>PYTHONPATH</key>
     <string>__REPO_ROOT__/src</string>

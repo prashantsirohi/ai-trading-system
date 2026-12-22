@@ -3,19 +3,21 @@
 # with login/boot/wake catch-up and external-drive/network readiness waiting.
 #
 # Usage:
-#   scripts/install_launchd_evening_run.sh [--print] [--hour 18] [--minute 15] [--interval 1800] [--wait-seconds 60]
+#   scripts/install_launchd_evening_run.sh [--print] [--daemon] [--user USER] [--hour 18] [--minute 15] [--interval 1800] [--wait-seconds 60]
 #   scripts/install_launchd_evening_run.sh --install [--hour 18] [--minute 15] [--interval 1800] [--wait-seconds 60]
-#   scripts/install_launchd_evening_run.sh --uninstall
+#   sudo scripts/install_launchd_evening_run.sh --daemon --install [--hour 18] [--minute 15] [--interval 1800] [--wait-seconds 60]
+#   scripts/install_launchd_evening_run.sh [--daemon] --uninstall
 
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMPLATE="$REPO/scripts/com.aitradingsystem.evening_run.plist.template"
 LABEL="com.aitradingsystem.evening_run"
-PLIST_DEST="$HOME/Library/LaunchAgents/${LABEL}.plist"
 PY="$REPO/.venv/bin/python"
 
 ACTION="print"
+DAEMON=0
+RUN_USER="${SUDO_USER:-$(id -un)}"
 HOUR=18
 MINUTE=15
 INTERVAL=1800
@@ -35,6 +37,14 @@ while [[ $# -gt 0 ]]; do
       ACTION="uninstall"
       shift
       ;;
+    --daemon)
+      DAEMON=1
+      shift
+      ;;
+    --user)
+      RUN_USER="${2:?missing value for --user}"
+      shift 2
+      ;;
     --hour)
       HOUR="${2:?missing value for --hour}"
       shift 2
@@ -52,7 +62,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      sed -n '2,9p' "$0"
+      sed -n '2,10p' "$0"
       exit 0
       ;;
     *)
@@ -79,8 +89,29 @@ if [[ ! "$WAIT_SECONDS" =~ ^[0-9]+$ ]] || (( WAIT_SECONDS < 0 )); then
   exit 2
 fi
 
+if [[ "$DAEMON" -eq 1 ]]; then
+  PLIST_DEST="/Library/LaunchDaemons/${LABEL}.plist"
+  TARGET_HOME="$(eval echo "~${RUN_USER}")"
+  TARGET_UID="$(id -u "$RUN_USER")"
+  AGENT_PLIST="${TARGET_HOME}/Library/LaunchAgents/${LABEL}.plist"
+else
+  PLIST_DEST="$HOME/Library/LaunchAgents/${LABEL}.plist"
+  TARGET_HOME="$HOME"
+  TARGET_UID="$(id -u)"
+  AGENT_PLIST=""
+fi
+
+if [[ "$DAEMON" -eq 1 && "$ACTION" != "print" && "$(id -u)" -ne 0 ]]; then
+  echo "System LaunchDaemon --${ACTION} requires sudo: sudo $0 --daemon --${ACTION}" >&2
+  exit 2
+fi
+
 if [[ "$ACTION" == "uninstall" ]]; then
-  launchctl bootout "gui/$(id -u)" "$PLIST_DEST" >/dev/null 2>&1 || launchctl unload "$PLIST_DEST" >/dev/null 2>&1 || true
+  if [[ "$DAEMON" -eq 1 ]]; then
+    launchctl bootout system "$PLIST_DEST" >/dev/null 2>&1 || launchctl unload "$PLIST_DEST" >/dev/null 2>&1 || true
+  else
+    launchctl bootout "gui/${TARGET_UID}" "$PLIST_DEST" >/dev/null 2>&1 || launchctl unload "$PLIST_DEST" >/dev/null 2>&1 || true
+  fi
   rm -f "$PLIST_DEST"
   echo "Uninstalled $PLIST_DEST"
   exit 0
@@ -100,14 +131,23 @@ print(paths.logs_dir)
 PY
 )"
 
-RENDERED="$(PYTHONPATH="$REPO/src" "$PY" - "$TEMPLATE" "$REPO" "$LOGS_DIR" "$HOUR" "$MINUTE" "$INTERVAL" "$WAIT_SECONDS" <<'PY'
+RENDERED="$(PYTHONPATH="$REPO/src" "$PY" - "$TEMPLATE" "$REPO" "$LOGS_DIR" "$HOUR" "$MINUTE" "$INTERVAL" "$WAIT_SECONDS" "$DAEMON" "$RUN_USER" "$TARGET_HOME" <<'PY'
+import html
 import sys
 from pathlib import Path
 
-template, repo, logs_dir, hour, minute, interval, wait_seconds = sys.argv[1:]
+template, repo, logs_dir, hour, minute, interval, wait_seconds, daemon, run_user, target_home = sys.argv[1:]
 text = Path(template).read_text(encoding="utf-8")
+if daemon == "1":
+    user_block = f"  <key>UserName</key>\n  <string>{html.escape(run_user)}</string>\n"
+    env_block = f"    <key>HOME</key>\n    <string>{html.escape(target_home)}</string>\n"
+else:
+    user_block = ""
+    env_block = ""
 text = (
-    text.replace("__REPO_ROOT__", repo)
+    text.replace("__DAEMON_USER_BLOCK__", user_block)
+    .replace("__DAEMON_ENV_BLOCK__", env_block)
+    .replace("__REPO_ROOT__", repo)
     .replace("__LOGS_DIR__", logs_dir)
     .replace("__HOUR__", str(int(hour)))
     .replace("__MINUTE__", str(int(minute)))
@@ -123,9 +163,26 @@ if [[ "$ACTION" == "print" ]]; then
   exit 0
 fi
 
-mkdir -p "$HOME/Library/LaunchAgents" "$LOGS_DIR"
-printf '%s' "$RENDERED" > "$PLIST_DEST"
-plutil -lint "$PLIST_DEST"
-launchctl bootout "gui/$(id -u)" "$PLIST_DEST" >/dev/null 2>&1 || launchctl unload "$PLIST_DEST" >/dev/null 2>&1 || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST_DEST" >/dev/null 2>&1 || launchctl load "$PLIST_DEST"
-echo "Installed and loaded $PLIST_DEST (Mon-Fri ${HOUR}:$(printf '%02d' "$MINUTE") + boot/wake catch-up every ${INTERVAL}s)"
+if [[ "$DAEMON" -eq 1 ]]; then
+  if [[ -n "$AGENT_PLIST" && -f "$AGENT_PLIST" ]]; then
+    launchctl bootout "gui/${TARGET_UID}" "$AGENT_PLIST" >/dev/null 2>&1 || true
+    rm -f "$AGENT_PLIST"
+    echo "Removed prior per-user LaunchAgent $AGENT_PLIST"
+  fi
+  mkdir -p /Library/LaunchDaemons "$LOGS_DIR"
+  chown -R "$RUN_USER" "$LOGS_DIR"
+  printf '%s' "$RENDERED" > "$PLIST_DEST"
+  chown root:wheel "$PLIST_DEST"
+  chmod 644 "$PLIST_DEST"
+  plutil -lint "$PLIST_DEST"
+  launchctl bootout system "$PLIST_DEST" >/dev/null 2>&1 || launchctl unload "$PLIST_DEST" >/dev/null 2>&1 || true
+  launchctl bootstrap system "$PLIST_DEST" >/dev/null 2>&1 || launchctl load "$PLIST_DEST"
+  echo "Installed and loaded system LaunchDaemon $PLIST_DEST as user '$RUN_USER' (Mon-Fri ${HOUR}:$(printf '%02d' "$MINUTE") + boot/wake catch-up every ${INTERVAL}s)"
+else
+  mkdir -p "$HOME/Library/LaunchAgents" "$LOGS_DIR"
+  printf '%s' "$RENDERED" > "$PLIST_DEST"
+  plutil -lint "$PLIST_DEST"
+  launchctl bootout "gui/${TARGET_UID}" "$PLIST_DEST" >/dev/null 2>&1 || launchctl unload "$PLIST_DEST" >/dev/null 2>&1 || true
+  launchctl bootstrap "gui/${TARGET_UID}" "$PLIST_DEST" >/dev/null 2>&1 || launchctl load "$PLIST_DEST"
+  echo "Installed and loaded LaunchAgent $PLIST_DEST (Mon-Fri ${HOUR}:$(printf '%02d' "$MINUTE") + boot/wake catch-up every ${INTERVAL}s)"
+fi
