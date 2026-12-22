@@ -159,7 +159,7 @@ def test_longer_ohlcv_base_scores_higher_and_plateaus_at_26_weeks(tmp_path: Path
 
 def test_deduplication_and_top_n_cap() -> None:
     rows = [_pls_row("DUP", "flat_base", width=25, score=50.0), _pls_row("DUP", "cup_and_handle", width=40, score=75.0)]
-    rows += [_pls_row(f"S{i:02d}", "flat_base", width=25, score=40.0 + i) for i in range(30)]
+    rows += [_pls_row(f"S{i:02d}", "flat_base", width=25, score=50.0 + i) for i in range(30)]
     ws = pd.DataFrame([_ws_row(r["symbol_id"], "stage_2_advancing") for r in rows]).drop_duplicates("symbol_id")
 
     df, summary = pr.build_pattern_ranking(
@@ -216,3 +216,39 @@ def test_fake_workbook_publish_and_survives_retire_tabs(monkeypatch: pytest.Monk
     _retire_operator_tabs(manager)
     assert not fake.worksheet("06_Pattern_Ranking").hidden
     assert fake.worksheet("00_Decision").hidden
+
+
+def test_tightened_base_floor_min_score_and_rs_penalties(tmp_path: Path) -> None:
+    db_path = tmp_path / "ohlcv.duckdb"
+    end = date(2026, 12, 22)
+    bars = _sideways_bars(end, 40, pivot=100.0)
+    # Inject a 30% pullback at bar 10 (low=70.0 < 0.78*100)
+    bars[10] = (bars[10][0], 85.0, 70.0, 75.0)
+    _make_ohlcv(db_path, {"DEEP_PB": bars})
+    base_days = pr.compute_base_days_from_ohlcv(
+        db_path, symbols=["DEEP_PB"], run_date="2026-12-22", pivots={"DEEP_PB": 100.0}
+    )
+    # Only bars 1..9 count (bar 0 skipped as breakout > 100, bar 10 breaches 0.78 floor)
+    assert base_days["DEEP_PB"] == 9
+
+    pls = pd.DataFrame(
+        [
+            _pls_row("LOW_SCORE", "vcp", width=40, score=40.8),          # dropped: < 45
+            _pls_row("RISING_RS", "flat_base", width=25, score=60.0),    # +4 RS bonus
+            _pls_row("FADING_RS", "flat_base", width=25, score=60.0),    # -6 RS penalty
+            _pls_row("CHOPPY_BO", "flat_base", width=25, score=60.0),    # -6 RS - 3 failed BO
+        ]
+    )
+    ws = pd.DataFrame(
+        [
+            {**_ws_row("LOW_SCORE", "stage_2_advancing"), "weekly_rs_slope": 2.0, "relative_strength_improving": True, "failed_breakout_count": 0},
+            {**_ws_row("RISING_RS", "stage_2_advancing"), "weekly_rs_slope": 5.0, "relative_strength_improving": True, "failed_breakout_count": 0},
+            {**_ws_row("FADING_RS", "stage_2_advancing"), "weekly_rs_slope": -1.5, "relative_strength_improving": False, "failed_breakout_count": 0},
+            {**_ws_row("CHOPPY_BO", "stage_2_advancing"), "weekly_rs_slope": -1.5, "relative_strength_improving": False, "failed_breakout_count": 2},
+        ]
+    )
+    df, _ = pr.build_pattern_ranking(run_date="2026-12-22", pattern_lane_scan=pls, weekly_stage=ws)
+    assert "LOW_SCORE" not in set(df["Symbol"])
+    scores = dict(zip(df["Symbol"], df["Score"]))
+    assert scores["RISING_RS"] - scores["FADING_RS"] == pytest.approx(10.0)
+    assert scores["FADING_RS"] - scores["CHOPPY_BO"] == pytest.approx(3.0)

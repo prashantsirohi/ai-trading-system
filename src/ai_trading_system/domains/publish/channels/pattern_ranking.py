@@ -32,6 +32,7 @@ from ai_trading_system.platform.utils.env import load_project_env
 
 SHEET = PATTERN_RANKING_SHEET
 DEFAULT_TOP_N = 25
+DEFAULT_MIN_PATTERN_SCORE = 45.0
 MAX_OHLCV_LOOKBACK_BARS = 260
 HEADERS = [
     "Rank",
@@ -209,7 +210,7 @@ def compute_base_days_from_ohlcv(
         if pivot <= 0:
             continue
         ceiling = pivot * 1.03
-        floor = pivot * 0.65
+        floor = pivot * 0.78
         start_idx = 1 if len(bars) > 1 and bars[0][2] > pivot else 0
         count = 0
         for h, l, _ in bars[start_idx:]:
@@ -265,6 +266,7 @@ def build_pattern_ranking(
     ranked_universe: pd.DataFrame | None = None,
     ohlcv_db_path: Path | str | None = None,
     top_n: int = DEFAULT_TOP_N,
+    min_pattern_score: float = DEFAULT_MIN_PATTERN_SCORE,
     exchange: str = "NSE",
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Build ranked Late S1 / S2 + Base & 3W Continuation setups (1 row per symbol)."""
@@ -303,6 +305,8 @@ def build_pattern_ranking(
             raw_score = _to_float(rec.get("pattern_priority_score"))
             if raw_score is None:
                 raw_score = _to_float(rec.get("pattern_score")) or 0.0
+            if raw_score < float(min_pattern_score):
+                continue
             state = str(rec.get("pattern_state") or "watchlist").strip().lower()
             pivot = _to_float(rec.get("breakout_level"))
             if pivot is None or pivot <= 0:
@@ -344,6 +348,8 @@ def build_pattern_ranking(
             if not _qualifies_stage(raw_stage, tier=tier, stage_conf=stage_conf, stage1_rec=s1_map.get(sym)):
                 continue
             raw_score = _to_float(rec.get("breakout_score")) or 0.0
+            if raw_score < float(min_pattern_score):
+                continue
             candidates.append(
                 {
                     "symbol": sym,
@@ -415,6 +421,24 @@ def build_pattern_ranking(
         elif c["state"] == "watchlist" and c["volume_dry_up"]:
             state_vol += 2.0
 
+        ws_rec = ws_map.get(sym) or {}
+        rs_slope = _to_float(ws_rec.get("weekly_rs_slope"))
+        rs_improving = _is_truthy(ws_rec.get("relative_strength_improving"))
+        if rs_improving or (rs_slope is not None and rs_slope > 0.0):
+            rs_momentum_adj = 4.0
+        elif rs_slope is not None and rs_slope < 0.0:
+            rs_momentum_adj = -6.0
+        else:
+            rs_momentum_adj = 0.0
+
+        failed_bo = _to_float(ws_rec.get("failed_breakout_count")) or 0.0
+        if failed_bo >= 3:
+            failed_bo_penalty = -5.0
+        elif failed_bo >= 2:
+            failed_bo_penalty = -3.0
+        else:
+            failed_bo_penalty = 0.0
+
         score = (
             0.45 * c["raw_score"]
             + _base_maturity_score(base_weeks)
@@ -422,6 +446,8 @@ def build_pattern_ranking(
             + c["fam_bonus"]
             + state_vol
             + _rs_rank_bonus(univ_rank)
+            + rs_momentum_adj
+            + failed_bo_penalty
         )
         score = round(_clamp(score, 0.0, 100.0), 1)
 
