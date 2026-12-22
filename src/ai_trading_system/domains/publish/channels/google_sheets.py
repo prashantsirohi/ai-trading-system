@@ -24,6 +24,7 @@ from ai_trading_system.domains.publish.publish_payloads import format_rows_for_c
 
 WATCHLIST_CURRENT_SHEET = "02_Watchlist_Current"
 PORTFOLIO_SHEET = "03_Portfolio"
+PATTERN_RANKING_SHEET = "06_Pattern_Ranking"
 RUN_LOG_SHEET = "_RAW_RUN_LOG"
 RAW_VALUATION_SHEET = "_RAW_VALUATION_DASHBOARD"
 RAW_FUNDAMENTAL_WATCHLIST_SHEET = "_RAW_Fundamental_Watchlist"
@@ -57,6 +58,7 @@ OPERATOR_TAB_ORDER = [
     PORTFOLIO_SHEET,
     "04_Sector_Leadership",
     "05_Market_Breadth",
+    PATTERN_RANKING_SHEET,
 ]
 
 

@@ -131,6 +131,13 @@ PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.ingest.nse_mcp_va
 PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.ingest.nse_mcp_validator backup-preview --date 2026-12-18 --symbols RELIANCE,TCS
 ```
 
+Research-only `06_Pattern_Ranking` tab (Late S1 / S2 + Base & 3W Continuation patterns; `--local-publish` skips Google Sheets):
+
+```bash
+PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.publish.channels.pattern_ranking
+PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.publish.channels.pattern_ranking --run-id RUN_ID --top-n 25 --local-publish
+```
+
 Unified BSE-only new-symbol onboarding (preview, then apply):
 
 ```bash

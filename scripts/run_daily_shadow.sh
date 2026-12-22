@@ -277,7 +277,19 @@ else
 fi
 echo "----------------------------------------------------------------"
 
-# 6b. Optional non-blocking Daily AI Strategy Advisor (advisory/shadow only).
+# 6b. Research-only 06_Pattern_Ranking Google Sheet tab (non-blocking).
+#     Runs after research finishes; never changes core or research exit codes.
+if [[ "$STAGE_SET" == "research" || "${CORE_RC:-1}" -eq 0 ]]; then
+  PATRANK_ARGS=(--run-id "$RUN_ID")
+  if [[ "$IS_LOCAL_PUBLISH" -eq 1 ]]; then
+    PATRANK_ARGS+=(--local-publish)
+  fi
+  "$PY" -m ai_trading_system.domains.publish.channels.pattern_ranking \
+    "${PATRANK_ARGS[@]}" \
+    || echo "[daily-shadow] warning: pattern_ranking publish failed (non-blocking)" >&2
+fi
+
+# 6c. Optional non-blocking Daily AI Strategy Advisor (advisory/shadow only).
 #     Runs its own post-run gate and records SKIPPED when ADVISOR_RC != 0.
 if [[ "${AI_ADVISOR_ENABLED:-0}" == "1" ]]; then
   echo "[daily-shadow] running advisory AI strategy advisor for run_id=$RUN_ID (pipeline_rc=$ADVISOR_RC)"

@@ -47,6 +47,10 @@ Telegram has its own retry layer on top: `TELEGRAM_SEND_ATTEMPTS` (default `1`, 
 | `weekly_pdf` | `channels/weekly_pdf/channel.py::publish_weekly_pdf` (`publish.py:544-552`) | Weekly intel + rank/breakout/sector/pattern history (`weekly_pdf/data_loader.py`) | Local HTML + optional PDF under `<attempt_dir>/weekly_pdf/` | `informational` (**blocking**) | bypasses dedupe (`publish.py:356-360`) | 3, expo | Raises on hard error; PDF-only failure recorded in `pdf_error` without raising (`channel.py:24-36`) |
 | `local_summary` | `channels/watchlist_digest.py::render_watchlist_markdown` (`publish.py:363-380`) | `watchlist_candidates` | Local `watchlist_digest.md` under attempt dir | `diagnostic` (**blocking** when enabled) | sha256(channel + rank hash) | 3, expo | Only registered when `context.params["local_publish"]=True` (`publish.py:336-337`) |
 
+### Pattern ranking (post-research standalone CLI)
+
+`domains/publish/channels/pattern_ranking.py::main` runs non-blocking after the research leg in `scripts/run_daily_shadow.sh` (or standalone via `python -m ai_trading_system.domains.publish.channels.pattern_ranking`). It reads completed research artifacts (`pattern_lane_scan`, `weekly_stock_stage_universe`, optional `breakout_review_scan`, `stage1_scan`, `ranked_universe`) plus read-only `ohlcv.duckdb` bars to measure consolidation length, writes `pattern_ranking.csv` and `pattern_ranking_summary.json` under `<pipeline_runs_dir>/<run_id>/pattern_ranking/attempt_1/`, and updates the visible `06_Pattern_Ranking` tab (capped at top 25, 1 row per symbol, primary bases + 3-week continuation patterns). It never drives `core_v1` ranking or paper orders.
+
 ### Daily gainers (separate CLI)
 
 `domains/publish/channels/daily_gainers/cli.py::main` runs standalone via the `ai-trading-daily-gainers-report` entry point (`pyproject.toml`). It does not register a `PublisherDeliveryManager` channel role and is not part of the publish stage. It writes HTML + (optional) PDF to `--output-dir` (default `reports/daily_gainers/`) using OHLCV from `data/ohlcv.duckdb` and optional OpenRouter LLM enrichment (`cli.py:32-50`).
@@ -66,7 +70,7 @@ Authentication order in `_authenticate` (`google_sheets_manager.py:61-100`):
 
 Scopes (`google_sheets_manager.py:28-31`): `https://www.googleapis.com/auth/spreadsheets`, `https://www.googleapis.com/auth/drive`.
 
-The spreadsheet ID comes from `GOOGLE_SPREADSHEET_ID` (`google_sheets.py:20-25`, `runtime_config.py:79`). The visible operator workbook is `00_Today`, `02_Watchlist_Current`, `03_Portfolio`, `04_Sector_Leadership` and `05_Market_Breadth` (plus the user's own note tabs); every other tab the code wrote is hidden when dashboard publish runs. Nothing is deleted.
+The spreadsheet ID comes from `GOOGLE_SPREADSHEET_ID` (`google_sheets.py:20-25`, `runtime_config.py:79`). The visible operator workbook is `00_Today`, `02_Watchlist_Current`, `03_Portfolio`, `04_Sector_Leadership`, `05_Market_Breadth` and `06_Pattern_Ranking` (plus the user's own note tabs); every other tab the code wrote is hidden when dashboard publish runs. Nothing is deleted.
 
 ### Telegram (`channels/telegram.py`)
 
