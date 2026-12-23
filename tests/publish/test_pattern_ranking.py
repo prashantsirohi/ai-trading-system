@@ -208,8 +208,10 @@ def test_fake_workbook_publish_and_survives_retire_tabs(monkeypatch: pytest.Monk
     assert fake.deleted == []
     grid = fake.worksheet("06_Pattern_Ranking").values
     assert "RESEARCH ONLY" in grid[0][0]
-    assert grid[3] == pr.HEADERS
-    assert grid[4][1] == "ENGINERSIN"
+    assert grid[3][0].startswith("1. TODAY'S FRESH SETUPS")
+    assert grid[4] == pr.HEADERS
+    assert grid[5][1] == "ENGINERSIN"
+    assert any(str(r[0]).startswith("2. ACTIVE FOLLOW-THROUGH") for r in grid)
 
     # Core's retire_operator_tabs must NOT hide 06_Pattern_Ranking
     manager = GoogleSheetsManager()
@@ -252,3 +254,77 @@ def test_tightened_base_floor_min_score_and_rs_penalties(tmp_path: Path) -> None
     scores = dict(zip(df["Symbol"], df["Score"]))
     assert scores["RISING_RS"] - scores["FADING_RS"] == pytest.approx(10.0)
     assert scores["FADING_RS"] - scores["CHOPPY_BO"] == pytest.approx(3.0)
+
+
+def test_load_recent_pattern_picks_and_build_follow_through(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "pipeline_runs"
+    for rid, rdate, rows in [
+        (
+            "shadow-2026-12-21-190000",
+            "2026-12-21",
+            [
+                {"Symbol": "EXT", "Sector": "IT", "Stage": "S2", "Pattern": "vcp", "State": "confirmed", "Close": 100.0, "Breakout": 100.0, "Stop / Inv": 90.0},
+                {"Symbol": "STOPPED", "Sector": "IT", "Stage": "S2", "Pattern": "flat_base", "State": "confirmed", "Close": 100.0, "Breakout": 99.0, "Stop / Inv": 95.0},
+                {"Symbol": "IN_TODAY", "Sector": "IT", "Stage": "S2", "Pattern": "vcp", "State": "confirmed", "Close": 100.0, "Breakout": 98.0, "Stop / Inv": 90.0},
+            ],
+        ),
+        (
+            "shadow-2026-12-22-190000",
+            "2026-12-22",
+            [
+                {"Symbol": "EXT", "Sector": "IT", "Stage": "S2", "Pattern": "vcp", "State": "confirmed", "Close": 105.0, "Breakout": 100.0, "Stop / Inv": 90.0},
+                {"Symbol": "WATCH_BO", "Sector": "Pharma", "Stage": "S2", "Pattern": "darvas_box", "State": "watchlist", "Close": 99.0, "Breakout": 100.0, "Stop / Inv": 92.0},
+                {"Symbol": "BELOW_BO", "Sector": "Auto", "Stage": "S2", "Pattern": "flat_base", "State": "confirmed", "Close": 101.0, "Breakout": 100.0, "Stop / Inv": 92.0},
+            ],
+        ),
+        (
+            "shadow-2026-12-23-190000",
+            "2026-12-23",
+            [
+                {"Symbol": "CURRENT_DAY", "Sector": "IT", "Stage": "S2", "Pattern": "vcp", "State": "confirmed", "Close": 100.0, "Breakout": 99.0, "Stop / Inv": 90.0},
+            ],
+        ),
+    ]:
+        att = runs_dir / rid / "pattern_ranking" / "attempt_1"
+        att.mkdir(parents=True)
+        pd.DataFrame(rows).to_csv(att / "pattern_ranking.csv", index=False)
+        (att / "pattern_ranking_summary.json").write_text(f'{{"run_date": "{rdate}"}}', encoding="utf-8")
+
+    prior = pr.load_recent_pattern_picks(
+        runs_dir,
+        current_run_date="2026-12-23",
+        lookback_sessions=10,
+        exclude_symbols={"IN_TODAY"},
+    )
+    assert set(prior["Symbol"]) == {"EXT", "STOPPED", "WATCH_BO", "BELOW_BO"}
+    # EXT keeps earliest First Seen (12-21) and Sig Close (100.0)
+    ext_row = prior[prior["Symbol"] == "EXT"].iloc[0]
+    assert ext_row["First Seen"] == "2026-12-21"
+    assert ext_row["Close"] == 100.0
+
+    db_path = tmp_path / "ohlcv.duckdb"
+    _make_ohlcv(
+        db_path,
+        {
+            "EXT": [(date(2026, 12, 22), 107.0, 102.0, 106.0), (date(2026, 12, 23), 112.0, 105.0, 110.0)],
+            "STOPPED": [(date(2026, 12, 22), 101.0, 94.0, 98.0), (date(2026, 12, 23), 103.0, 97.0, 102.0)],
+            "WATCH_BO": [(date(2026, 12, 23), 104.0, 99.0, 103.0)],
+            "BELOW_BO": [(date(2026, 12, 23), 100.0, 96.0, 97.0)],
+        },
+    )
+    ft, stats = pr.build_follow_through(run_date="2026-12-23", prior_picks=prior, ohlcv_db_path=db_path)
+    assert stats == {
+        "follow_through_total": 4,
+        "follow_through_shown": 4,
+        "follow_through_active": 3,
+        "follow_through_stopped": 1,
+    }
+    by_sym = ft.set_index("Symbol")
+    assert by_sym.loc["EXT", "Status"] == "Extended (>8%)"
+    assert by_sym.loc["EXT", "Days"] == 2
+    assert by_sym.loc["EXT", "Peak %"] == 12.0
+    assert by_sym.loc["WATCH_BO", "Status"] == "Broke Out"
+    assert by_sym.loc["BELOW_BO", "Status"] == "Below BO"
+    assert by_sym.loc["STOPPED", "Status"] == "Stopped Out"
+    # Stopped row sorts last even though its close recovered above sig close
+    assert ft.iloc[-1]["Symbol"] == "STOPPED"
