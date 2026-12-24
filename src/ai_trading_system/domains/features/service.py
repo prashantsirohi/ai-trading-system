@@ -376,8 +376,19 @@ class FeaturesOrchestrationService:
             feature_store_dir=str(paths.feature_store_dir),
             masterdb_path=str(paths.master_db_path),
         )
-        return {"status": "completed", "feature_store_dir": str(paths.feature_store_dir),
-                "universe_index": benchmark}
+        from ai_trading_system.domains.features.industry_rs import compute_industry_rs
+
+        industry_result = compute_industry_rs(
+            ohlcv_db_path=paths.ohlcv_db_path,
+            master_db_path=paths.master_db_path,
+            feature_store_dir=paths.feature_store_dir,
+        )
+        return {
+            "status": "completed",
+            "feature_store_dir": str(paths.feature_store_dir),
+            "universe_index": benchmark,
+            "industry_rs": industry_result.__dict__,
+        }
 
     def _valuation_universes(self, context: StageContext) -> list[str]:
         raw_universes = context.params.get("valuation_universes") or "UNIV_TOP500_MCAP,UNIV_TOP1000_MCAP"

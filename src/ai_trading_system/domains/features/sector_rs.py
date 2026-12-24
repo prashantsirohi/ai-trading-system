@@ -64,21 +64,11 @@ def add_benchmark_relative_features(
 
 
 def load_all_symbols_with_sector(masterdb_path: str = _DEFAULT_MASTERDB):
-    """Load all symbols from symbols table with sector mapping via sector_mapping"""
-    conn = sqlite3.connect(masterdb_path)
+    """Load all NSE symbols mapped to canonical Level 1 ``system_sector``."""
+    from ai_trading_system.domains.features.taxonomy import load_symbol_taxonomy
 
-    rows = conn.execute("""
-        SELECT s.symbol_id, COALESCE(sm.system_sector, 'Other')
-        FROM symbols s
-        LEFT JOIN sector_mapping sm ON s.sector = sm.industry
-        WHERE s.exchange = 'NSE'
-    """).fetchall()
-
-    conn.close()
-
-    sector_map = {sym: sector for sym, sector in rows}
-
-    return sector_map
+    taxonomy = load_symbol_taxonomy(masterdb_path, exchange="NSE")
+    return {symbol: entry["system_sector"] for symbol, entry in taxonomy.items()}
 
 
 def load_liquidity_filtered_symbols(

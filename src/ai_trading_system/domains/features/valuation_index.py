@@ -259,26 +259,15 @@ def _load_prices(conn: duckdb.DuckDBPyConnection, *, from_date: str | None, to_d
 
 
 def _load_sector_map(master_db_path: str | Path) -> dict[str, dict[str, str]]:
-    if not Path(master_db_path).exists():
-        return {}
-    conn = sqlite3.connect(str(master_db_path))
-    try:
-        rows = conn.execute(
-            """
-            SELECT
-                s.symbol_id,
-                COALESCE(sm.system_sector, s.sector, 'Other') AS sector_name,
-                COALESCE(s.industry, s.sector, '') AS industry_group
-            FROM symbols s
-            LEFT JOIN sector_mapping sm ON s.sector = sm.industry
-            WHERE s.exchange = 'NSE'
-            """
-        ).fetchall()
-    finally:
-        conn.close()
+    from ai_trading_system.domains.features.taxonomy import load_symbol_taxonomy
+
+    taxonomy = load_symbol_taxonomy(master_db_path, exchange="NSE")
     return {
-        str(symbol).upper(): {"sector_name": str(sector or "Other"), "industry_group": str(industry or "")}
-        for symbol, sector, industry in rows
+        symbol: {
+            "sector_name": entry["system_sector"],
+            "industry_group": entry["industry_group"],
+        }
+        for symbol, entry in taxonomy.items()
     }
 
 
