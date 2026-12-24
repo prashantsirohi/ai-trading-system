@@ -366,7 +366,7 @@ def test_valuation_cycle_features_labels_extreme_percentiles(tmp_path: Path) -> 
     conn = duckdb.connect(str(db), read_only=True)
     try:
         latest = conn.execute(
-            "SELECT valuation_zone, cycle_signal, pe_median_5y, pe_avg_5y FROM valuation_cycle_features ORDER BY date DESC LIMIT 1"
+            "SELECT valuation_zone, cycle_signal, pe_median_5y, pe_avg_5y, pe_200dma, pe_distance_from_200dma FROM valuation_cycle_features ORDER BY date DESC LIMIT 1"
         ).fetchone()
     finally:
         conn.close()
@@ -374,6 +374,8 @@ def test_valuation_cycle_features_labels_extreme_percentiles(tmp_path: Path) -> 
     assert latest[1] in {"top_zone", "neutral"}
     assert latest[2] is not None
     assert latest[3] is not None
+    assert latest[4] is not None
+    assert latest[5] is not None
 
 
 def test_valuation_cycle_features_insert_uses_column_names_for_legacy_table_order(tmp_path: Path) -> None:
@@ -454,3 +456,218 @@ def test_valuation_cycle_features_use_partial_history_when_full_window_unavailab
         conn.close()
     assert latest[0] is not None
     assert latest[1] != "unknown"
+
+
+def test_valuation_index_uses_t_minus_1_membership_and_weights(tmp_path: Path) -> None:
+    """Day-2 surge in CCC must not pull CCC into day-2 top-2 membership or distort weights."""
+    ohlcv = tmp_path / "ohlcv.duckdb"
+    screener = tmp_path / "screener.db"
+    master = tmp_path / "master.db"
+    _create_master(master)
+    conn = duckdb.connect(str(ohlcv))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE _catalog (
+                symbol_id VARCHAR, exchange VARCHAR, timestamp TIMESTAMP,
+                close DOUBLE, adjusted_close DOUBLE
+            )
+            """
+        )
+        # Day 1 mcap (all 10 shares): AAA=1000, BBB=800, CCC=500 -> top-2 are AAA, BBB.
+        # Day 2 prices: AAA=110 (+10%), BBB=80 (0%), CCC=200 (+300% -> mcap=2000).
+        conn.executemany(
+            "INSERT INTO _catalog VALUES (?, 'NSE', ?, ?, ?)",
+            [
+                ("AAA", "2026-01-10", 100.0, 100.0),
+                ("BBB", "2026-01-10", 80.0, 80.0),
+                ("CCC", "2026-01-10", 50.0, 50.0),
+                ("AAA", "2026-01-11", 110.0, 110.0),
+                ("BBB", "2026-01-11", 80.0, 80.0),
+                ("CCC", "2026-01-11", 200.0, 200.0),
+            ],
+        )
+    finally:
+        conn.close()
+
+    sc = sqlite3.connect(str(screener))
+    try:
+        sc.execute(
+            """
+            CREATE TABLE screener_financials (
+                symbol TEXT, period_type TEXT, report_date DATE, metric_id TEXT,
+                value REAL, available_at DATE, source TEXT, sync_batch_id TEXT, synced_at TIMESTAMP
+            )
+            """
+        )
+        rows = []
+        for sym in ("AAA", "BBB", "CCC"):
+            rows.extend(
+                [
+                    (sym, "annual", "2025-03-31", "net_profit", 50.0, "2025-06-30", "screener", "b1", "2026-01-01"),
+                    (sym, "annual", "2025-03-31", "sales", 200.0, "2025-06-30", "screener", "b1", "2026-01-01"),
+                    (sym, "annual", "2025-03-31", "operating_profit", 80.0, "2025-06-30", "screener", "b1", "2026-01-01"),
+                    (sym, "annual", "2025-03-31", "adjusted_equity_shares_cr", 10.0, "2025-06-30", "screener", "b1", "2026-01-01"),
+                ]
+            )
+        sc.executemany("INSERT INTO screener_financials VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        sc.commit()
+    finally:
+        sc.close()
+
+    refresh_fundamental_ttm(ohlcv_db_path=ohlcv, screener_db_path=screener, valuation_dates=["2026-01-10", "2026-01-11"])
+    refresh_valuation_index(
+        ohlcv_db_path=ohlcv,
+        master_db_path=master,
+        universes=["UNIV_TOP2_MCAP"],
+        from_date="2026-01-10",
+        to_date="2026-01-11",
+    )
+
+    conn = duckdb.connect(str(ohlcv), read_only=True)
+    try:
+        members = {
+            r[0]
+            for r in conn.execute(
+                "SELECT symbol FROM universe_membership WHERE universe_id='UNIV_TOP2_MCAP' AND as_of_date='2026-01-11'"
+            ).fetchall()
+        }
+        ew = conn.execute(
+            "SELECT return_1d FROM universe_index_daily WHERE universe_id='UNIV_TOP2_MCAP' AND index_type='equal_weight' AND date='2026-01-11'"
+        ).fetchone()[0]
+        mw = conn.execute(
+            "SELECT return_1d FROM universe_index_daily WHERE universe_id='UNIV_TOP2_MCAP' AND index_type='market_cap_weight' AND date='2026-01-11'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+    assert members == {"AAA", "BBB"}
+    # EW return = mean(0.10, 0.0) = 0.05
+    assert abs(float(ew) - 0.05) < 1e-9
+    # MW return weighted by day-1 mcap (1000, 800): (1000*0.10 + 800*0.0) / 1800
+    expected_mw = 100.0 / 1800.0
+    assert abs(float(mw) - expected_mw) < 1e-9
+
+
+def test_valuation_index_holds_level_on_low_coverage() -> None:
+    stock = pd.DataFrame(
+        [
+            {
+                "universe_id": "UNIV_TOP2_MCAP", "symbol": "AAA",
+                "date": pd.Timestamp("2026-01-10").date(), "close": 100.0,
+                "previous_date": pd.Timestamp("2026-01-09").date(), "previous_close": 100.0,
+                "market_cap_cr": 1000.0, "ttm_net_profit_cr": 100.0,
+            },
+            {
+                "universe_id": "UNIV_TOP2_MCAP", "symbol": "BBB",
+                "date": pd.Timestamp("2026-01-10").date(), "close": 50.0,
+                "previous_date": pd.Timestamp("2025-12-01").date(), "previous_close": 40.0,
+                "market_cap_cr": 500.0, "ttm_net_profit_cr": 50.0,
+            },
+        ]
+    )
+    index = _build_universe_index(stock, min_used_ratio=0.70)
+    assert index["return_1d"].isna().all()
+    assert (index["level"] == 1000.0).all()
+
+
+def test_valuation_index_rechains_after_mid_history_repair(tmp_path: Path) -> None:
+    from ai_trading_system.domains.features.valuation_index import _rechain_subsequent_index_levels
+
+    db = tmp_path / "ohlcv.duckdb"
+    conn = duckdb.connect(str(db))
+    try:
+        ensure_valuation_schema(conn)
+        conn.executemany(
+            "INSERT INTO universe_index_daily VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("UNIV_TOP2_MCAP", "equal_weight", "2026-01-10", 1000.0, None, 2, 1000, 100, 10, 0.1),
+                ("UNIV_TOP2_MCAP", "equal_weight", "2026-01-11", 1100.0, 0.10, 2, 1100, 100, 11, 0.09),
+                ("UNIV_TOP2_MCAP", "equal_weight", "2026-01-12", 1050.0, 0.05, 2, 1155, 100, 11.5, 0.08),
+            ],
+        )
+        _rechain_subsequent_index_levels(conn, universe_ids=["UNIV_TOP2_MCAP"], after_date="2026-01-11")
+        level_12 = conn.execute(
+            "SELECT level FROM universe_index_daily WHERE date = '2026-01-12' AND index_type = 'equal_weight'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert abs(float(level_12) - 1155.0) < 1e-9
+
+
+def test_sector_valuation_masks_negative_pe_computes_profitable_pe_and_paired_index(tmp_path: Path) -> None:
+    from ai_trading_system.domains.features.valuation_index import (
+        _build_sector_valuation,
+        _rechain_subsequent_sector_index_levels,
+    )
+
+    # Sector with 2 stocks: AAA profitable (+10%), BBB larger loss (-10%) -> total_profit < 0.
+    stock = pd.DataFrame(
+        [
+            {
+                "universe_id": "UNIV_TOP5_MCAP", "sector_name": "Metals", "symbol": "AAA",
+                "date": pd.Timestamp("2026-01-10").date(), "close": 100.0,
+                "previous_date": pd.Timestamp("2026-01-09").date(), "previous_close": 100.0,
+                "market_cap_cr": 1000.0, "prior_market_cap_cr": 1000.0,
+                "ttm_net_profit_cr": 50.0, "pe_ttm": 20.0,
+            },
+            {
+                "universe_id": "UNIV_TOP5_MCAP", "sector_name": "Metals", "symbol": "BBB",
+                "date": pd.Timestamp("2026-01-10").date(), "close": 100.0,
+                "previous_date": pd.Timestamp("2026-01-09").date(), "previous_close": 100.0,
+                "market_cap_cr": 1000.0, "prior_market_cap_cr": 1000.0,
+                "ttm_net_profit_cr": -80.0, "pe_ttm": None,
+            },
+            {
+                "universe_id": "UNIV_TOP5_MCAP", "sector_name": "Metals", "symbol": "AAA",
+                "date": pd.Timestamp("2026-01-11").date(), "close": 110.0,
+                "previous_date": pd.Timestamp("2026-01-10").date(), "previous_close": 100.0,
+                "market_cap_cr": 1100.0, "prior_market_cap_cr": 1000.0,
+                "ttm_net_profit_cr": 50.0, "pe_ttm": 22.0,
+            },
+            {
+                "universe_id": "UNIV_TOP5_MCAP", "sector_name": "Metals", "symbol": "BBB",
+                "date": pd.Timestamp("2026-01-11").date(), "close": 90.0,
+                "previous_date": pd.Timestamp("2026-01-10").date(), "previous_close": 100.0,
+                "market_cap_cr": 900.0, "prior_market_cap_cr": 1000.0,
+                "ttm_net_profit_cr": -80.0, "pe_ttm": None,
+            },
+        ]
+    )
+
+    sector = _build_sector_valuation(stock)
+    day1 = sector.loc[sector["date"] == pd.Timestamp("2026-01-10").date()].iloc[0]
+    day2 = sector.loc[sector["date"] == pd.Timestamp("2026-01-11").date()].iloc[0]
+
+    assert pd.isna(day1["pe_ttm"])
+    assert abs(float(day1["pe_ttm_profitable_only"]) - 20.0) < 1e-9
+    assert abs(float(day1["earnings_coverage_pct"]) - 1.0) < 1e-9
+    assert day1["quality_flag"] == "low_constituents"
+    assert abs(float(day1["level_equal_weight"]) - 1000.0) < 1e-9
+    assert abs(float(day2["level_equal_weight"]) - 1000.0) < 1e-9
+    assert abs(float(day2["level_mcap_weight"]) - 1000.0) < 1e-9
+
+    # Verify forward re-chaining on sector_valuation_daily.
+    db = tmp_path / "ohlcv.duckdb"
+    conn = duckdb.connect(str(db))
+    try:
+        ensure_valuation_schema(conn)
+        conn.execute(
+            """
+            INSERT INTO sector_valuation_daily (
+                universe_id, date, sector_name, constituent_count,
+                level_equal_weight, return_1d_ew, level_mcap_weight, return_1d_mcap
+            ) VALUES
+                ('UNIV_TOP5_MCAP', '2026-01-10', 'Metals', 5, 1000.0, NULL, 1000.0, NULL),
+                ('UNIV_TOP5_MCAP', '2026-01-11', 'Metals', 5, 1100.0, 0.10, 1200.0, 0.20),
+                ('UNIV_TOP5_MCAP', '2026-01-12', 'Metals', 5, 999.0, 0.05, 999.0, -0.10)
+            """
+        )
+        _rechain_subsequent_sector_index_levels(conn, universe_ids=["UNIV_TOP5_MCAP"], after_date="2026-01-11")
+        row = conn.execute(
+            "SELECT level_equal_weight, level_mcap_weight FROM sector_valuation_daily WHERE date = '2026-01-12'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert abs(float(row[0]) - 1155.0) < 1e-9
+    assert abs(float(row[1]) - 1080.0) < 1e-9

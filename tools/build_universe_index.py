@@ -20,8 +20,9 @@ Gap intolerance
 ---------------
 If a trading day is missing mid-history (consecutive `_catalog` dates skip a
 day), the tool raises explicitly so operators can decide whether to backfill
-OHLCV or accept the gap. ``--allow-gaps`` makes a gap day a held-level bar
-with ``quality_flag='gap'`` instead.
+OHLCV or accept the gap. ``--allow-gaps`` allows continuing past >5 calendar
+day gaps without aborting, letting ``compute_index_bar``'s
+``max_return_gap_days`` and ``min_used_ratio`` hold the level if coverage drops.
 """
 
 from __future__ import annotations
@@ -86,6 +87,25 @@ def _existing_dates(ohlcv_db_path: Path) -> set[date]:
     return {row[0] for row in rows}
 
 
+def _level_before(ohlcv_db_path: Path, before_date: date) -> tuple[date, float] | None:
+    """Return ``(date, level)`` for the latest persisted bar strictly before ``before_date``."""
+    con = duckdb.connect(str(ohlcv_db_path), read_only=True)
+    try:
+        row = con.execute(
+            """
+            SELECT date, close FROM _index_catalog
+             WHERE index_code = ?
+               AND date < ?
+             ORDER BY date DESC
+             LIMIT 1
+            """,
+            [UNIVERSE_INDEX_CODE, before_date],
+        ).fetchone()
+    finally:
+        con.close()
+    return (row[0], float(row[1])) if row else None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build UNIV_TOP1000 universe index.")
     parser.add_argument("--from-date", required=True, help="ISO date (inclusive)")
@@ -116,7 +136,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--allow-gaps",
         action="store_true",
-        help="Skip-day gaps emit held-level bars instead of raising.",
+        help=(
+            "Continue past >5 calendar day gaps without aborting; "
+            "compute_index_bar holds the level if coverage drops below min_used_ratio."
+        ),
     )
     parser.add_argument("--log-level", default="INFO")
     args = parser.parse_args(argv)
@@ -160,13 +183,14 @@ def main(argv: list[str] | None = None) -> int:
 
     skip_dates = _existing_dates(paths.ohlcv_db_path) if not args.rebuild else set()
 
-    # Initial level.
-    latest = latest_index_level(paths.ohlcv_db_path)
-    if latest is None:
+    # Initial level: seed strictly before start so mid-history incremental runs
+    # do not pull from a later bar.
+    prior_bar = None if args.rebuild else _level_before(paths.ohlcv_db_path, start)
+    if prior_bar is None:
         prev_level = UNIVERSE_INDEX_BASE_LEVEL
     else:
-        prev_level = latest[1]
-        logger.info("resuming from %s level=%.4f", latest[0], prev_level)
+        prev_level = prior_bar[1]
+        logger.info("seeding from %s level=%.4f", prior_bar[0], prev_level)
 
     membership_cache: dict[tuple[int, int], list[str]] = {}
     membership_rebalance_date: dict[tuple[int, int], date] = {}

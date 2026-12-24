@@ -171,10 +171,10 @@ class FamilyPolicy:
 
 @dataclass(frozen=True)
 class OutcomePolicy:
-    version: str = "pattern-r0-outcome-policy-v2"
+    version: str = "pattern-r0-outcome-policy-v3"
     horizons: tuple[int, ...] = (5, 10, 20)
-    benchmark_symbol: str = "UNIV_TOP1000_EW"
-    benchmark_source: str = "universe_index_daily:UNIV_TOP1000_MCAP:equal_weight"
+    benchmark_symbol: str = "UNIV_TOP1000"
+    benchmark_source: str = "_index_catalog:UNIV_TOP1000"
     breakout_buffer_pct: float = 0.0
     failed_breakout_close_below_invalidation: bool = True
     matched_control_method: str = "same_date_lane_history_band_liquidity_decile_nearest_symbol"

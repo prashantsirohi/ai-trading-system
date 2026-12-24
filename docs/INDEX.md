@@ -107,6 +107,7 @@
 - [package_migration](development/package_migration.md)
 - [legacy_cleanup_plan](development/legacy_cleanup_plan.md)
 - [mcp_v2_plan](development/mcp_v2_plan.md) — v2 delivery plan and implemented boundaries; current behavior is catalogued in `reference/mcp_tools.md`
+- [equal_weight_sector_valuation_industry_rs_mcp_plan](development/equal_weight_sector_valuation_industry_rs_mcp_plan.md) — planned equal-weight index consolidation, sectoral index valuation, industry RS, and MCP hardening/exposure
 - [journal_mcp_tools](reference/journal_mcp_tools.md) — private account-scoped journal MCP contract
 - [adding_new_stage](development/adding_new_stage.md)
 - [adding_new_factor](development/adding_new_factor.md)

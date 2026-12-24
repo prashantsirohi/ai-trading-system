@@ -245,7 +245,7 @@ def test_metrics_and_winner_recall_keep_precision_and_recall_populations_separat
 
 def test_parallel_run_reports_progress_and_resumes_completed_date(tmp_path: Path) -> None:
     market = pd.concat(
-        [_market("IPO1", 40), _market("IPO2", 40, base=120.0), _market("UNIV_TOP1000_EW", 40, base=20_000.0)],
+        [_market("IPO1", 40), _market("IPO2", 40, base=120.0), _market("UNIV_TOP1000", 40, base=20_000.0)],
         ignore_index=True,
     )
     as_of = market["timestamp"].max().date().isoformat()

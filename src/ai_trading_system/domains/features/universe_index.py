@@ -39,6 +39,16 @@ DEFAULT_TOP_N = 1000
 DEFAULT_LOOKBACK_DAYS = 365
 DEFAULT_MIN_RECENT_DAYS = 180
 DEFAULT_MIN_USED_RATIO = 0.70
+DEFAULT_MAX_RETURN_GAP_DAYS = 7
+
+
+def _catalog_price_expr(con: duckdb.DuckDBPyConnection) -> str:
+    """Return the split/bonus-adjusted close SQL expression when available."""
+    columns = {
+        str(row[1])
+        for row in con.execute("PRAGMA table_info('_catalog')").fetchall()
+    }
+    return "COALESCE(adjusted_close, close)" if "adjusted_close" in columns else "close"
 
 
 # Predicates that define "eligible for top-1000 selection". Listed here so
@@ -168,13 +178,13 @@ def eligible_symbols_for_lookback(
         SELECT
             symbol_id,
             MEDIAN(close * volume) AS median_turnover,
-            COUNT(*) AS recent_days
+            COUNT(DISTINCT CAST(timestamp AS DATE)) AS recent_days
           FROM _catalog
          WHERE CAST(timestamp AS DATE) BETWEEN ? AND ?
            AND {where_predicates}
          GROUP BY symbol_id
-        HAVING COUNT(*) >= ?
-         ORDER BY median_turnover DESC
+        HAVING COUNT(DISTINCT CAST(timestamp AS DATE)) >= ?
+         ORDER BY median_turnover DESC, symbol_id ASC
     """
     con = duckdb.connect(str(ohlcv_db_path), read_only=True)
     try:
@@ -227,12 +237,15 @@ def compute_index_bar(
     previous_index_level: float,
     rebalance_date: date,
     min_used_ratio: float = DEFAULT_MIN_USED_RATIO,
+    max_return_gap_days: int = DEFAULT_MAX_RETURN_GAP_DAYS,
     exchange: str = "NSE",
 ) -> tuple[float, IndexBarDiagnostics]:
     """Equal-weight composite of constituents' daily returns at ``bar_date``.
 
     ``daily_return = mean( close[bar_date] / close[prev_bar] - 1 )`` over
-    constituents that have both prices present.
+    constituents that have both prices present using adjusted close (with raw
+    close fallback). Prior bars older than ``max_return_gap_days`` calendar
+    days are excluded so halted symbols do not inject multi-period jumps.
 
     If ``n_used / len(constituents) < min_used_ratio``, the bar holds at the
     previous level (no chain corruption) and ``quality_flag='low_coverage'``.
@@ -255,36 +268,44 @@ def compute_index_bar(
             quality_flag="sparse_membership",
         )
 
-    # Pull today's close + the most recent prior close strictly before bar_date
-    # for each constituent. Single round-trip query.
+    # Pull today's close + the most recent prior close within
+    # max_return_gap_days strictly before bar_date for each constituent.
+    min_prior_date = bar_date - timedelta(days=max_return_gap_days)
     placeholders = ",".join("?" for _ in constituents)
-    sql = f"""
-        WITH today AS (
-            SELECT symbol_id, close AS close_today
-              FROM _catalog
-             WHERE exchange = ?
-               AND CAST(timestamp AS DATE) = ?
-               AND symbol_id IN ({placeholders})
-               AND close > 0
-        ),
-        prior AS (
-            SELECT symbol_id,
-                   FIRST(close ORDER BY timestamp DESC) AS close_prev
-              FROM _catalog
-             WHERE exchange = ?
-               AND CAST(timestamp AS DATE) < ?
-               AND symbol_id IN ({placeholders})
-               AND close > 0
-             GROUP BY symbol_id
-        )
-        SELECT today.symbol_id, today.close_today, prior.close_prev
-          FROM today
-          JOIN prior USING (symbol_id)
-         WHERE prior.close_prev > 0
-    """
-    params: list[object] = [exchange, bar_date, *constituents, exchange, bar_date, *constituents]
     con = duckdb.connect(str(ohlcv_db_path), read_only=True)
     try:
+        price_expr = _catalog_price_expr(con)
+        sql = f"""
+            WITH today AS (
+                SELECT symbol_id,
+                       FIRST({price_expr} ORDER BY timestamp DESC) AS close_today
+                  FROM _catalog
+                 WHERE exchange = ?
+                   AND CAST(timestamp AS DATE) = ?
+                   AND symbol_id IN ({placeholders})
+                   AND {price_expr} > 0
+                 GROUP BY symbol_id
+            ),
+            prior AS (
+                SELECT symbol_id,
+                       FIRST({price_expr} ORDER BY timestamp DESC) AS close_prev
+                  FROM _catalog
+                 WHERE exchange = ?
+                   AND CAST(timestamp AS DATE) < ?
+                   AND CAST(timestamp AS DATE) >= ?
+                   AND symbol_id IN ({placeholders})
+                   AND {price_expr} > 0
+                 GROUP BY symbol_id
+            )
+            SELECT today.symbol_id, today.close_today, prior.close_prev
+              FROM today
+              JOIN prior USING (symbol_id)
+             WHERE prior.close_prev > 0
+        """
+        params: list[object] = [
+            exchange, bar_date, *constituents,
+            exchange, bar_date, min_prior_date, *constituents,
+        ]
         df = con.execute(sql, params).fetchdf()
     finally:
         con.close()

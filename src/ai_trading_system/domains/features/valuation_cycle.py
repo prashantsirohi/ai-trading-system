@@ -62,6 +62,8 @@ def refresh_valuation_cycle_features(
                         pe_pctile_10y,
                         pe_median_5y,
                         pe_avg_5y,
+                        pe_200dma,
+                        pe_distance_from_200dma,
                         pe_zscore_3y,
                         pe_zscore_5y,
                         pe_zscore_10y,
@@ -79,6 +81,8 @@ def refresh_valuation_cycle_features(
                         pe_pctile_10y,
                         pe_median_5y,
                         pe_avg_5y,
+                        pe_200dma,
+                        pe_distance_from_200dma,
                         pe_zscore_3y,
                         pe_zscore_5y,
                         pe_zscore_10y,
@@ -150,6 +154,12 @@ def _compute_cycle_features(frame: pd.DataFrame, *, min_history_days: int) -> pd
             if label == "5y":
                 group.loc[:, "pe_median_5y"] = pe.rolling(window, min_periods=min_periods).median()
                 group.loc[:, "pe_avg_5y"] = mean
+        ma_min_periods = min(100, min_history_days)
+        pe_200dma = pe.rolling(200, min_periods=ma_min_periods).mean()
+        group.loc[:, "pe_200dma"] = pe_200dma
+        group.loc[:, "pe_distance_from_200dma"] = (
+            pe / pe_200dma.where(pe_200dma.ne(0)) - 1.0
+        ) * 100.0
         group.loc[:, "valuation_zone"] = group.apply(_valuation_zone, axis=1)
         group.loc[:, "cycle_signal"] = group.apply(_cycle_signal, axis=1)
         pieces.append(group)
@@ -165,6 +175,8 @@ def _compute_cycle_features(frame: pd.DataFrame, *, min_history_days: int) -> pd
         "pe_pctile_10y",
         "pe_median_5y",
         "pe_avg_5y",
+        "pe_200dma",
+        "pe_distance_from_200dma",
         "pe_zscore_3y",
         "pe_zscore_5y",
         "pe_zscore_10y",

@@ -71,3 +71,35 @@ def test_backtest_as_of_excludes_later_completed_run(ctx: McpContext) -> None:
     assert get_backtest_runs(ctx, as_of="2026-01-08")["data"] == []
     assert get_backtest_result(ctx, "opt-1", as_of="2026-01-08")["data"] == {}
     assert get_backtest_trades(ctx, "opt-1", as_of="2026-01-08")["data"] == []
+
+
+def test_backtest_result_filters_future_iteration_rows_on_running_run(
+    ctx: McpContext, connection_guard
+) -> None:
+    import duckdb
+
+    with connection_guard.paused():
+        with duckdb.connect(str(ctx.control_plane_db)) as conn:
+            conn.execute(
+                """INSERT INTO strategy_optimization_run
+                   (optimization_run_id, recipe_name, strategy_id, status,
+                    baseline_rule_pack_id, champion_rule_pack_id, from_date, to_date,
+                    seed, max_trials, started_at, completed_at)
+                   VALUES ('opt-running', 'r', 's', 'running', 'base', 'champ',
+                           '2025-01-01', '2025-12-31', 1, 5,
+                           '2026-01-05 09:00:00', NULL)"""
+            )
+            conn.execute(
+                """INSERT INTO strategy_iteration_result
+                   (optimization_run_id, iteration, rule_pack_id, fold_index, fold_role,
+                    fitness, cagr, sharpe, sortino, max_drawdown_pct, win_rate,
+                    profit_factor, trade_count, trades_per_year, total_return_pct,
+                    benchmark_return_pct, benchmark_symbol, accepted, rejection_reason,
+                    created_at)
+                   VALUES
+                   ('opt-running', -1, 'base', 0, 'test', 1.0, 10.0, 1.0, 1.0, 5.0, 0.5, 1.5, 10, 10.0, 10.0, 5.0, 'UNIV_TOP1000', TRUE, NULL, '2026-01-05 10:00:00'),
+                   ('opt-running', -1, 'base', 1, 'test', 1.2, 12.0, 1.2, 1.2, 4.0, 0.6, 1.8, 12, 12.0, 12.0, 6.0, 'UNIV_TOP1000', TRUE, NULL, '2026-01-09 10:00:00')"""
+            )
+    result = get_backtest_result(ctx, "opt-running", iteration="baseline", as_of="2026-01-06")["data"]
+    assert len(result["metrics"]) == 1
+    assert result["metrics"][0]["fold_index"] == 0

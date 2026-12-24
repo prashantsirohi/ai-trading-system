@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import duckdb
+import pytest
 
 from ai_trading_system.interfaces.mcp.context import McpContext, McpProfile
+from ai_trading_system.interfaces.mcp.envelope import FutureDataError, envelope
 from ai_trading_system.interfaces.mcp.tools.fundamental_discovery import (
     get_fundamental_lane_overview,
     get_fundamental_thesis,
@@ -162,3 +164,150 @@ def test_governance_and_lifecycle_tools_fail_closed_on_missing_optional_tables(c
     assert get_candidate_history(ctx, symbol="AAA")["data"] == []
     assert get_investigator_evidence(ctx, symbol="AAA")["data"] == []
     assert get_opportunity_episode(ctx, "missing")["data"] is None
+
+
+def test_envelope_asserts_not_future_on_dict_payloads() -> None:
+    with pytest.raises(FutureDataError):
+        envelope(
+            {"run": {"completed_at": "2026-01-10"}},
+            source="test",
+            as_of_status="EXACT",
+            as_of_requested="2026-01-08",
+            date_fields=("completed_at",),
+        )
+
+
+def test_get_pipeline_run_bounds_started_at_and_subquery_counts(
+    ctx: McpContext, connection_guard
+) -> None:
+    with connection_guard.paused():
+        with duckdb.connect(str(ctx.control_plane_db)) as conn:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS pipeline_run (
+                    run_id VARCHAR, run_date DATE, status VARCHAR,
+                    started_at TIMESTAMP, ended_at TIMESTAMP,
+                    error_class VARCHAR, error_message VARCHAR,
+                    current_stage VARCHAR, metadata_json VARCHAR
+                )"""
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS pipeline_stage_run (
+                    stage_run_id VARCHAR, run_id VARCHAR, stage_name VARCHAR,
+                    attempt_number INTEGER, status VARCHAR,
+                    started_at TIMESTAMP, ended_at TIMESTAMP
+                )"""
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS pipeline_artifact (
+                    artifact_id VARCHAR, run_id VARCHAR, stage_name VARCHAR,
+                    attempt_number INTEGER, artifact_type VARCHAR, uri VARCHAR,
+                    created_at TIMESTAMP
+                )"""
+            )
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS dq_result (
+                    dq_id VARCHAR, run_id VARCHAR, stage_name VARCHAR,
+                    status VARCHAR, severity VARCHAR, created_at TIMESTAMP
+                )"""
+            )
+            conn.execute(
+                """INSERT INTO pipeline_run VALUES
+                   ('r-early', '2026-01-05', 'completed', '2026-01-05 09:00:00', '2026-01-09 10:00:00', NULL, NULL, NULL, NULL),
+                   ('r-backfill', '2026-01-05', 'completed', '2026-01-09 09:00:00', '2026-01-09 10:00:00', NULL, NULL, NULL, NULL)"""
+            )
+            conn.execute(
+                """INSERT INTO pipeline_stage_run VALUES
+                   ('s1', 'r-early', 'ingest', 1, 'completed', '2026-01-05 09:05:00', '2026-01-05 09:10:00'),
+                   ('s2', 'r-early', 'rank', 1, 'completed', '2026-01-09 09:05:00', '2026-01-09 09:10:00')"""
+            )
+            conn.execute(
+                """INSERT INTO pipeline_artifact VALUES
+                   ('a1', 'r-early', 'ingest', 1, 'x', '/tmp/x', '2026-01-05 09:10:00'),
+                   ('a2', 'r-early', 'rank', 1, 'y', '/tmp/y', '2026-01-09 09:10:00')"""
+            )
+            conn.execute(
+                """INSERT INTO dq_result VALUES
+                   ('d1', 'r-early', 'ingest', 'FAIL', 'WARN', '2026-01-05 09:10:00'),
+                   ('d2', 'r-early', 'rank', 'FAIL', 'CRIT', '2026-01-09 09:10:00')"""
+            )
+    rows = get_pipeline_run(ctx, as_of="2026-01-06")["data"]
+    assert [row["run_id"] for row in rows] == ["r-early"]
+    assert rows[0]["stage_attempt_count"] == 1
+    assert rows[0]["artifact_count"] == 1
+    assert rows[0]["dq_issue_count"] == 1
+    assert rows[0]["status"] == "RUNNING_AS_OF"
+
+
+def test_sector_leadership_handles_missing_fundamentals_db(
+    ctx: McpContext, connection_guard
+) -> None:
+    if ctx.fundamentals_db.exists():
+        with connection_guard.paused():
+            ctx.fundamentals_db.unlink()
+    response = get_sector_leadership(ctx)
+    assert response["meta"]["as_of_status"] == "LATEST"
+    assert any("fundamentals.duckdb is unavailable" in note for note in response["meta"]["notes"])
+
+
+def test_data_freshness_reports_missing_when_projection_table_absent(
+    tmp_path, monkeypatch, connection_guard
+) -> None:
+    root = tmp_path / "no-proj"
+    root.mkdir()
+    with connection_guard.paused():
+        duckdb.connect(str(root / "control_plane.duckdb")).close()
+        duckdb.connect(str(root / "fundamentals.duckdb")).close()
+    monkeypatch.setenv("DATA_ROOT", str(root))
+    empty_ctx = McpContext.from_env(McpProfile.FIXTURE)
+    freshness = get_data_freshness(empty_ctx)["data"]
+    fund = [row for row in freshness if row["surface"] == "fundamental_discovery"]
+    assert len(fund) == 1
+    assert fund[0]["freshness_status"] == "MISSING"
+
+
+def test_growth_rows_fail_closed_without_available_at(
+    tmp_path, monkeypatch, connection_guard
+) -> None:
+    from ai_trading_system.interfaces.mcp.tools.fundamentals import _growth_rows
+
+    db_path = tmp_path / "fund.duckdb"
+    with connection_guard.paused():
+        with duckdb.connect(str(db_path)) as conn:
+            conn.execute(
+                "CREATE TABLE company_growth_features (symbol VARCHAR, report_date DATE, revenue_growth DOUBLE)"
+            )
+            conn.execute(
+                "INSERT INTO company_growth_features VALUES ('AAA', '2026-01-01', 0.25)"
+            )
+    with duckdb.connect(str(db_path), read_only=True) as conn:
+        assert _growth_rows(conn, "AAA", "standalone", cutoff=None) != []
+        assert _growth_rows(conn, "AAA", "standalone", cutoff=__import__("datetime").date(2026, 1, 5)) == []
+
+
+def test_sector_leadership_reads_canonical_ohlcv_valuation_cycle_features(
+    ctx: McpContext, connection_guard
+) -> None:
+    from ai_trading_system.domains.features.valuation_schema import ensure_valuation_schema
+
+    with connection_guard.paused():
+        with duckdb.connect(str(ctx.ohlcv_db)) as conn:
+            ensure_valuation_schema(conn)
+            conn.execute(
+                """INSERT INTO valuation_cycle_features (
+                    entity_type, entity_id, date, pe_ttm, earnings_yield,
+                    pe_pctile_3y, pe_pctile_5y, pe_pctile_10y,
+                    pe_median_5y, pe_avg_5y, pe_200dma, pe_distance_from_200dma,
+                    pe_zscore_3y, pe_zscore_5y, pe_zscore_10y,
+                    valuation_zone, cycle_signal
+                ) VALUES (
+                    'sector', 'UNIV_TOP1000_MCAP:IT', DATE '2026-01-09', 28.0, 0.035,
+                    65.0, 60.0, 58.0, 26.0, 27.0, 25.0, 12.0, 0.5, 0.3, 0.2,
+                    'fair', 'neutral'
+                )"""
+            )
+    response = get_sector_leadership(ctx)
+    assert "ohlcv.duckdb:valuation_cycle_features" in response["meta"]["source"]
+    it_rows = [row for row in response["data"] if row.get("sector_name") == "IT"]
+    assert len(it_rows) == 1
+    assert it_rows[0]["valuation"]["entity_id"] == "UNIV_TOP1000_MCAP:IT"
+    assert it_rows[0]["valuation"]["pe_200dma"] == 25.0

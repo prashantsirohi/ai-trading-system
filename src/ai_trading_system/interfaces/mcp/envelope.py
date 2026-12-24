@@ -159,6 +159,23 @@ def assert_not_future(
                 )
 
 
+def _assert_not_future_value(
+    value: Any,
+    cutoff: date,
+    date_fields: Sequence[str],
+) -> None:
+    """Recursively enforce ``cutoff`` on dicts and lists of dicts."""
+    if isinstance(value, dict):
+        assert_not_future([value], cutoff, date_fields)
+        for nested in value.values():
+            if isinstance(nested, (dict, list)):
+                _assert_not_future_value(nested, cutoff, date_fields)
+    elif isinstance(value, list):
+        for item in value:
+            if isinstance(item, (dict, list)):
+                _assert_not_future_value(item, cutoff, date_fields)
+
+
 def envelope(
     data: Any,
     *,
@@ -190,6 +207,8 @@ def envelope(
         assert_not_future(data, requested, date_fields)
         row_count = len(data)
     else:
+        if requested is not None and date_fields and isinstance(data, dict):
+            _assert_not_future_value(data, requested, date_fields)
         row_count = None
 
     effective = coerce_date(as_of_effective)

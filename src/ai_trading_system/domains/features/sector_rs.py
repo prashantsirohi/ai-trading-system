@@ -87,6 +87,7 @@ def load_liquidity_filtered_symbols(
     top_n: int = 800,
     min_recent_days: int = 180,
     lookback_days: int = 365,
+    exchange: str = "NSE",
 ) -> list[str]:
     """Select a broad but liquid sector-strength universe from recent OHLCV history.
 
@@ -95,7 +96,10 @@ def load_liquidity_filtered_symbols(
     do not distort the sector breadth signal.
     """
     conn_duck = duckdb.connect(db_path, read_only=True)
-    max_ts = conn_duck.execute("SELECT MAX(timestamp) FROM _catalog").fetchone()[0]
+    max_ts = conn_duck.execute(
+        "SELECT MAX(timestamp) FROM _catalog WHERE exchange = ?",
+        [exchange],
+    ).fetchone()[0]
     if max_ts is None:
         conn_duck.close()
         return []
@@ -106,17 +110,18 @@ def load_liquidity_filtered_symbols(
             symbol_id,
             MEDIAN(close * volume) AS median_turnover,
             AVG(close * volume) AS avg_turnover,
-            COUNT(*) AS recent_days
+            COUNT(DISTINCT CAST(timestamp AS DATE)) AS recent_days
         FROM _catalog
-        WHERE timestamp >= ?
+        WHERE exchange = ?
+          AND timestamp >= ?
           AND close IS NOT NULL
           AND volume IS NOT NULL
           AND volume > 0
         GROUP BY symbol_id
-        HAVING COUNT(*) >= ?
-        ORDER BY median_turnover DESC, avg_turnover DESC
+        HAVING COUNT(DISTINCT CAST(timestamp AS DATE)) >= ?
+        ORDER BY median_turnover DESC, avg_turnover DESC, symbol_id ASC
     """
-    liq_df = conn_duck.execute(query, [lookback_start, min_recent_days]).df()
+    liq_df = conn_duck.execute(query, [exchange, lookback_start, min_recent_days]).df()
     conn_duck.close()
     if liq_df.empty:
         return []
@@ -347,14 +352,41 @@ def compute_all_symbols_rs(
 
     logger.info("Step 3: Fetching OHLCV data from DuckDB...")
     conn_duck = duckdb.connect(db_path, read_only=True)
-    query = """
-        SELECT symbol_id, timestamp, close
-        FROM _catalog
-        WHERE symbol_id = ANY(?)
-        ORDER BY symbol_id, timestamp
-    """
-    ohlcv = conn_duck.execute(query, [all_symbols]).df()
-    conn_duck.close()
+    try:
+        catalog_columns = {
+            str(row[1])
+            for row in conn_duck.execute("PRAGMA table_info('_catalog')").fetchall()
+        }
+        price_expr = (
+            "COALESCE(adjusted_close, close)"
+            if "adjusted_close" in catalog_columns
+            else "close"
+        )
+        query = f"""
+            SELECT symbol_id, timestamp, {price_expr} AS close
+            FROM _catalog
+            WHERE symbol_id = ANY(?)
+              AND exchange = 'NSE'
+            ORDER BY symbol_id, timestamp
+        """
+        ohlcv = conn_duck.execute(query, [all_symbols]).df()
+        univ_bench_df = pd.DataFrame()
+        has_index_catalog = bool(
+            conn_duck.execute(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = '_index_catalog'"
+            ).fetchone()[0]
+        )
+        if has_index_catalog:
+            univ_bench_df = conn_duck.execute(
+                """
+                SELECT CAST(date AS DATE) AS date, close
+                FROM _index_catalog
+                WHERE index_code = 'UNIV_TOP1000'
+                ORDER BY date
+                """
+            ).df()
+    finally:
+        conn_duck.close()
     logger.info("Fetched %s rows for %s symbols", len(ohlcv), len(all_symbols))
     if ohlcv.empty:
         logger.warning("No OHLCV rows available for sector RS; writing empty artifacts.")
@@ -372,13 +404,27 @@ def compute_all_symbols_rs(
     returns = close_df.pct_change(fill_method=None)
     logger.info("Returns shape: %s", returns.shape)
 
-    logger.info("Step 6: Computing Equal-Weight Index returns...")
-    ew_index_ret = returns.mean(axis=1)
-    logger.info("EW Index returns: %s days", len(ew_index_ret))
-
-    logger.info("Step 7: Converting to EW Index price (base=100)...")
-    ew_index = (1 + ew_index_ret).cumprod() * 100
-    ew_index.name = "ew_index"
+    logger.info("Step 6: Resolving benchmark index (preferring UNIV_TOP1000)...")
+    ew_index: pd.Series | None = None
+    if not univ_bench_df.empty:
+        bench_series = (
+            univ_bench_df.assign(date=pd.to_datetime(univ_bench_df["date"]).dt.normalize())
+            .drop_duplicates(subset=["date"], keep="last")
+            .set_index("date")["close"]
+            .astype(float)
+        )
+        aligned_bench = bench_series.reindex(close_df.index)
+        if int(aligned_bench.notna().sum()) >= 2:
+            ew_index = aligned_bench.rename("ew_index")
+            logger.info(
+                "Using persisted UNIV_TOP1000 benchmark (%s overlapping days)",
+                int(ew_index.notna().sum()),
+            )
+    if ew_index is None:
+        ew_index_ret = returns.mean(axis=1)
+        logger.info("Fallback EW Index returns: %s days", len(ew_index_ret))
+        ew_index = (1 + ew_index_ret).cumprod() * 100
+        ew_index.name = "ew_index"
     logger.info("EW Index range: %.2f to %.2f", ew_index.min(), ew_index.max())
 
     logger.info("Step 8: Computing RS features...")

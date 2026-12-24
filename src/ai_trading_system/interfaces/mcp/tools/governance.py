@@ -32,21 +32,33 @@ def get_pipeline_run(
             rows = []
         else:
             clauses, params = [], []
+            sub_params: list[Any] = []
             if run_id:
                 clauses.append("r.run_id=?")
                 params.append(run_id)
             if cutoff:
+                cutoff_iso = cutoff.isoformat()
                 clauses.append("r.run_date<=CAST(? AS DATE)")
-                params.append(cutoff.isoformat())
+                params.append(cutoff_iso)
+                clauses.append("(r.started_at IS NULL OR CAST(r.started_at AS DATE)<=CAST(? AS DATE))")
+                params.append(cutoff_iso)
+                stage_cutoff_clause = "AND (s.started_at IS NULL OR CAST(s.started_at AS DATE)<=CAST(? AS DATE))"
+                artifact_cutoff_clause = "AND CAST(a.created_at AS DATE)<=CAST(? AS DATE)"
+                dq_cutoff_clause = "AND CAST(d.created_at AS DATE)<=CAST(? AS DATE)"
+                sub_params = [cutoff_iso, cutoff_iso, cutoff_iso]
+            else:
+                stage_cutoff_clause = ""
+                artifact_cutoff_clause = ""
+                dq_cutoff_clause = ""
             where = "WHERE " + " AND ".join(clauses) if clauses else ""
             rows = _records(conn.execute(
                 f"""SELECT r.*,
-                    (SELECT COUNT(*) FROM pipeline_stage_run s WHERE s.run_id=r.run_id) AS stage_attempt_count,
-                    (SELECT COUNT(*) FROM pipeline_artifact a WHERE a.run_id=r.run_id) AS artifact_count,
-                    (SELECT COUNT(*) FROM dq_result d WHERE d.run_id=r.run_id AND d.status NOT IN ('passed','PASS','PASSED')) AS dq_issue_count
+                    (SELECT COUNT(*) FROM pipeline_stage_run s WHERE s.run_id=r.run_id {stage_cutoff_clause}) AS stage_attempt_count,
+                    (SELECT COUNT(*) FROM pipeline_artifact a WHERE a.run_id=r.run_id {artifact_cutoff_clause}) AS artifact_count,
+                    (SELECT COUNT(*) FROM dq_result d WHERE d.run_id=r.run_id AND d.status NOT IN ('passed','PASS','PASSED') {dq_cutoff_clause}) AS dq_issue_count
                     FROM pipeline_run r {where}
                     ORDER BY r.run_date DESC, r.started_at DESC LIMIT ?""",
-                [*params, row_limit],
+                [*sub_params, *params, row_limit],
             ).fetchdf())
             if cutoff:
                 for row in rows:
@@ -182,6 +194,8 @@ def get_data_freshness(
                 age = ((cutoff or date.today()) - observed).days if observed else None
                 rows.append({"surface": "fundamental_discovery", "latest_date": observed.isoformat() if observed else None,
                              "age_days": age, "freshness_status": "CURRENT" if age is not None and age <= 7 else ("STALE" if age is not None else "MISSING")})
+            else:
+                rows.append({"surface": "fundamental_discovery", "latest_date": None, "freshness_status": "MISSING"})
     except StoreUnavailableError:
         rows.append({"surface": "fundamental_discovery", "latest_date": None, "freshness_status": "MISSING"})
     observed_dates = [

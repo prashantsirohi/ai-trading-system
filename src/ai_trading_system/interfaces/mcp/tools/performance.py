@@ -403,9 +403,11 @@ def get_backtest_result(
                           sortino,max_drawdown_pct,win_rate,profit_factor,trade_count,
                           trades_per_year,total_return_pct,benchmark_return_pct,
                           benchmark_symbol,accepted,rejection_reason,created_at
-                   FROM strategy_iteration_result WHERE optimization_run_id=? AND iteration=?
+                   FROM strategy_iteration_result
+                   WHERE optimization_run_id=? AND iteration=?
+                     AND (? IS NULL OR CAST(created_at AS DATE)<=?)
                    ORDER BY fold_index""",
-                [optimization_run_id, selected],
+                [optimization_run_id, selected, cutoff, cutoff],
             ))
             data = {"run": runs[0], "selected_iteration": selected, "metrics": metrics} if runs else {}
     effective = coerce_date(data.get("run", {}).get("completed_at")) if data else None

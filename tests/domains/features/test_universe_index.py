@@ -414,3 +414,141 @@ def test_trading_days_between_excludes_isolated_sparse_rows(tmp_path):
     )
 
     assert days == [date(2024, 1, 1), date(2024, 1, 3)]
+
+
+def test_compute_index_bar_uses_adjusted_close_across_split(tmp_path):
+    db = tmp_path / "ohlcv.duckdb"
+    con = duckdb.connect(str(db))
+    con.execute(
+        """
+        CREATE TABLE _catalog (
+            symbol_id VARCHAR, exchange VARCHAR,
+            timestamp TIMESTAMP, close DOUBLE, adjusted_close DOUBLE, volume BIGINT
+        )
+        """
+    )
+    d0 = date(2024, 7, 1)
+    d1 = date(2024, 7, 2)
+    # 1:2 split: raw close halves from 200 -> 100, adjusted_close stays flat at 100.
+    con.executemany(
+        "INSERT INTO _catalog VALUES (?, 'NSE', ?, ?, ?, 1000)",
+        [
+            ("SPLIT", d0, 200.0, 100.0),
+            ("SPLIT", d1, 100.0, 100.0),
+            ("FLAT", d0, 50.0, None),
+            ("FLAT", d1, 50.0, None),
+        ],
+    )
+    con.close()
+
+    new_level, diag = compute_index_bar(
+        db,
+        bar_date=d1,
+        constituents=["SPLIT", "FLAT"],
+        previous_index_level=100.0,
+        rebalance_date=d0,
+        min_used_ratio=0.7,
+    )
+    assert abs(new_level - 100.0) < 1e-9
+    assert diag.daily_return == 0.0
+    assert diag.quality_flag == "ok"
+
+
+def test_compute_index_bar_excludes_stale_prior_beyond_gap(tmp_path):
+    db = tmp_path / "ohlcv.duckdb"
+    con = duckdb.connect(str(db))
+    con.execute(
+        """
+        CREATE TABLE _catalog (
+            symbol_id VARCHAR, exchange VARCHAR,
+            timestamp TIMESTAMP, close DOUBLE, volume BIGINT
+        )
+        """
+    )
+    d_old = date(2024, 6, 1)
+    d_prev = date(2024, 7, 1)
+    d_curr = date(2024, 7, 2)
+    con.executemany(
+        "INSERT INTO _catalog VALUES (?, 'NSE', ?, ?, 1000)",
+        [
+            ("FRESH", d_prev, 100.0),
+            ("FRESH", d_curr, 102.0),
+            ("HALTED", d_old, 10.0),
+            ("HALTED", d_curr, 50.0),
+        ],
+    )
+    con.close()
+
+    new_level, diag = compute_index_bar(
+        db,
+        bar_date=d_curr,
+        constituents=["FRESH", "HALTED"],
+        previous_index_level=100.0,
+        rebalance_date=d_prev,
+        min_used_ratio=0.5,
+        max_return_gap_days=7,
+    )
+    assert diag.n_used == 1
+    assert diag.n_missing == 1
+    assert abs(new_level - 102.0) < 1e-9
+
+
+def test_build_universe_index_mid_history_seeds_from_prior_bar(tmp_path):
+    db = tmp_path / "ohlcv.duckdb"
+    ensure_index_catalog_tables(db)
+    con = duckdb.connect(str(db))
+    con.executemany(
+        """
+        INSERT INTO _index_catalog (index_code, date, open, high, low, close, volume, provider)
+        VALUES (?, ?, ?, ?, ?, ?, 0, 'derived')
+        """,
+        [
+            (UNIVERSE_INDEX_CODE, date(2024, 1, 2), 100.0, 100.0, 100.0, 100.0),
+            (UNIVERSE_INDEX_CODE, date(2024, 1, 5), 110.0, 110.0, 110.0, 110.0),
+            (UNIVERSE_INDEX_CODE, date(2024, 1, 20), 150.0, 150.0, 150.0, 150.0),
+        ],
+    )
+    con.close()
+
+    assert build_universe_index._level_before(db, date(2024, 1, 10)) == (date(2024, 1, 5), 110.0)
+    assert build_universe_index._level_before(db, date(2024, 1, 2)) is None
+
+
+def test_benchmark_index_loads_canonical_univ_top1000_and_legacy_universe_index_daily(tmp_path):
+    from ai_trading_system.domains.features.benchmark_index import (
+        BENCHMARK_SOURCE,
+        BENCHMARK_SYMBOL,
+        load_benchmark_levels,
+    )
+    from ai_trading_system.domains.features.valuation_schema import ensure_valuation_schema
+
+    assert BENCHMARK_SYMBOL == "UNIV_TOP1000"
+    assert BENCHMARK_SOURCE == "_index_catalog:UNIV_TOP1000"
+
+    db = tmp_path / "ohlcv.duckdb"
+    ensure_index_catalog_tables(db)
+    con = duckdb.connect(str(db))
+    ensure_valuation_schema(con)
+    con.execute(
+        """
+        INSERT INTO _index_catalog (index_code, date, open, high, low, close, volume, provider)
+        VALUES ('UNIV_TOP1000', '2024-01-02', 100.0, 100.0, 100.0, 100.0, 0, 'derived'),
+               ('UNIV_TOP1000', '2024-01-03', 105.0, 105.0, 105.0, 105.0, 0, 'derived')
+        """
+    )
+    con.execute(
+        """
+        INSERT INTO universe_index_daily
+        VALUES ('UNIV_TOP1000_MCAP', 'equal_weight', '2024-01-02', 1000.0, NULL, 10, 1000, 100, 10, 0.1)
+        """
+    )
+    con.close()
+
+    canonical = load_benchmark_levels(db)
+    assert list(canonical["close"]) == [100.0, 105.0]
+
+    legacy = load_benchmark_levels(db, source="universe_index_daily:UNIV_TOP1000_MCAP:equal_weight")
+    assert list(legacy["close"]) == [1000.0]
+
+    with pytest.raises(ValueError, match="Unsupported benchmark source"):
+        load_benchmark_levels(db, source="_catalog:DROP_ME")

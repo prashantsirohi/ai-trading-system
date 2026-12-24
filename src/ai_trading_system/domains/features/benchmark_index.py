@@ -1,14 +1,12 @@
 """Governed loader for the system benchmark index.
 
-The system benchmark is the equal-weight liquid-1000 universe index. Its
-levels are stored in ``ohlcv.duckdb::universe_index_daily`` under universe id
-``UNIV_TOP1000_MCAP`` (the id names the top-1000-by-market-cap membership;
-the weighting is carried by ``index_type``). ``_index_catalog`` does not
-contain a matching code, so all consumers must load the benchmark through
-this module rather than assuming a catalog table.
+The canonical liquidity benchmark is the adjusted-close, monthly
+point-in-time top-1000 liquid equal-weight index stored in
+``ohlcv.duckdb::_index_catalog`` under ``UNIV_TOP1000``.
 
-``benchmark_source`` strings are ``table:universe_id:index_type`` and are the
-serialized policy form used by pattern-lane calibration manifests.
+Legacy calibration manifests using ``universe_index_daily:UNIV_TOP1000_MCAP:equal_weight``
+remain supported for reproducibility; ``universe_index_daily`` is otherwise
+scoped to market-cap-ranked valuation and breadth analytics.
 """
 
 from __future__ import annotations
@@ -18,8 +16,9 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 
-BENCHMARK_SYMBOL = "UNIV_TOP1000_EW"
-BENCHMARK_SOURCE = "universe_index_daily:UNIV_TOP1000_MCAP:equal_weight"
+BENCHMARK_SYMBOL = "UNIV_TOP1000"
+BENCHMARK_SOURCE = "_index_catalog:UNIV_TOP1000"
+_ALLOWED_TABLES = frozenset({"_index_catalog", "universe_index_daily"})
 
 
 def load_benchmark_levels(
@@ -30,10 +29,14 @@ def load_benchmark_levels(
 ) -> pd.DataFrame:
     """Return the benchmark daily series as ``date``/``close`` columns.
 
-    Raises when the source table is missing or returns no rows — a silent
-    empty benchmark must never propagate into outcome computation.
+    Supports ``_index_catalog:<index_code>`` (canonical) and legacy
+    ``universe_index_daily:<universe_id>:<index_type>``. Raises when the
+    source is unsupported, the table is missing, or no rows are returned.
     """
-    table, universe_id, index_type = source.split(":")
+    parts = [part.strip() for part in str(source).split(":")]
+    if len(parts) not in (2, 3) or parts[0] not in _ALLOWED_TABLES:
+        raise ValueError(f"Unsupported benchmark source: {source!r}")
+    table = parts[0]
     conn = duckdb.connect(str(ohlcv_db), read_only=True)
     try:
         exists = bool(conn.execute(
@@ -42,18 +45,36 @@ def load_benchmark_levels(
         if not exists:
             raise RuntimeError(f"benchmark source table {table} is missing from {ohlcv_db}")
         clause = "AND date <= CAST(? AS DATE)" if through_date else ""
-        params: list[object] = [universe_id, index_type]
-        if through_date:
-            params.append(through_date)
-        frame = conn.execute(
-            f"""
-            SELECT CAST(date AS DATE) AS date, level AS close
-            FROM {table}
-            WHERE universe_id = ? AND index_type = ? {clause}
-            ORDER BY date
-            """,
-            params,
-        ).fetchdf()
+        if table == "_index_catalog":
+            if len(parts) != 2:
+                raise ValueError(f"Unsupported benchmark source: {source!r}")
+            params: list[object] = [parts[1]]
+            if through_date:
+                params.append(through_date)
+            frame = conn.execute(
+                f"""
+                SELECT CAST(date AS DATE) AS date, close
+                FROM _index_catalog
+                WHERE index_code = ? {clause}
+                ORDER BY date
+                """,
+                params,
+            ).fetchdf()
+        else:
+            if len(parts) != 3:
+                raise ValueError(f"Unsupported benchmark source: {source!r}")
+            params = [parts[1], parts[2]]
+            if through_date:
+                params.append(through_date)
+            frame = conn.execute(
+                f"""
+                SELECT CAST(date AS DATE) AS date, level AS close
+                FROM universe_index_daily
+                WHERE universe_id = ? AND index_type = ? {clause}
+                ORDER BY date
+                """,
+                params,
+            ).fetchdf()
     finally:
         conn.close()
     if frame.empty:

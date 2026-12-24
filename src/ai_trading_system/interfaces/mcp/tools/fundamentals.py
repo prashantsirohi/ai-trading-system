@@ -101,7 +101,9 @@ def _growth_rows(
     if "statement_basis" in columns:
         clauses.append("statement_basis = ?")
         params.append(basis)
-    if cutoff is not None and "available_at" in columns:
+    if cutoff is not None:
+        if "available_at" not in columns:
+            return []
         clauses.append("CAST(available_at AS DATE) <= CAST(? AS DATE)")
         params.append(cutoff.isoformat())
 
