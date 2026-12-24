@@ -74,12 +74,27 @@ The feature domain owns:
 
 `features_sector_rs` calls `universe_index.refresh_universe_index` before sector
 RS. It appends missing `UNIV_TOP1000` bars through the run date using existing
-monthly point-in-time membership rules. Earlier bars remain unchanged. Source
-session gaps over five calendar days or daily coverage below 70% fail the
+monthly point-in-time membership rules, `COALESCE(adjusted_close, close)` for
+returns, and a 7-calendar-day max prior-bar gap. Earlier bars remain unchanged.
+Source session gaps over five calendar days or daily coverage below 70% fail the
 substage; held levels are not published as fresh observations. A missing initial
 index requires the offline builder. The substage receipt includes `universe_index`
 status, bars written, and latest date. The ranking freshness gate remains 30
 calendar days. Valuation universe indices do not replace this benchmark.
+
+`sector_rs.py` consumes persisted `UNIV_TOP1000` (with NSE-only adjusted closes)
+when at least two dates overlap, and `features_sector_rs` then runs Level 2
+`industry_group` RS (`industry_rs.compute_industry_rs`), persisting
+`ohlcv.duckdb:industry_rs_daily` and `<feature_store_dir>/industry_rs/*.parquet`
+with `min_constituents = 5` (sparse groups fall back to parent `system_sector` RS).
+
+`features_valuation` ranks daily universe membership and market-cap weights from
+`t-1` closing market cap, masks `sector_valuation_daily.pe_ttm` when aggregate
+TTM profit is non-positive, records `pe_ttm_profitable_only`,
+`earnings_coverage_pct`, `quality_flag`, and paired sectoral equal-weight and
+market-cap-weight price indices (`level_equal_weight`, `level_mcap_weight`), and
+maintains canonical `ohlcv.duckdb:valuation_cycle_features` including `pe_200dma`
+and `pe_distance_from_200dma`.
 
 No full technical feature rebuild is required for this refresh. After recovering
 a stale benchmark, rerun sector RS and snapshot before retrying rank.

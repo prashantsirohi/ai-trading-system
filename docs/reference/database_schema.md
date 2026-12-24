@@ -129,6 +129,29 @@ Additional tables co-located in `ohlcv.duckdb` and ensured at startup. Read each
 - `_delivery` (`domains/ingest/delivery.py:124`)
 - `symbols`, `sectors`, `sector_constituents`, `sector_mapping` (`domains/ingest/masterdata.py:46/85/94/105`)
 
+Feature/valuation tables co-located in `ohlcv.duckdb`:
+
+### Table: `sector_valuation_daily`
+- **DDL source:** `domains/features/valuation_schema.py`
+- **Database:** `data/ohlcv.duckdb`
+- **Owner stage/domain:** `features_valuation` (`domains/features/valuation_index.py`)
+- **Primary key:** `(universe_id, date, sector_name)`
+- **Purpose:** Daily sectoral valuation aggregates, coverage/quality flags, and paired sectoral price indices. Includes `pe_ttm` (null when aggregate TTM profit `<= 0`), `pe_ttm_profitable_only`, `pe_median`, `pe_trimmed_avg`, `earnings_yield`, `loss_mcap_pct`, `earnings_coverage_pct`, `quality_flag`, `level_equal_weight`, `return_1d_ew`, `level_mcap_weight`, and `return_1d_mcap`.
+
+### Table: `valuation_cycle_features`
+- **DDL source:** `domains/features/valuation_schema.py`
+- **Database:** `data/ohlcv.duckdb`
+- **Owner stage/domain:** `features_valuation` (`domains/features/valuation_cycle.py`)
+- **Primary key:** `(entity_type, entity_id, date)`
+- **Purpose:** Canonical rolling valuation cycle bands for universe and sector entities (`entity_id = universe_id || ':' || sector_name` for sectors). Includes 3y/5y/10y P/E percentiles and z-scores, `pe_median_5y`, `pe_avg_5y`, `pe_200dma`, `pe_distance_from_200dma`, `valuation_zone`, and `cycle_signal`.
+
+### Table: `industry_rs_daily`
+- **DDL source:** `domains/features/industry_rs.py` (`ensure_industry_rs_schema`)
+- **Database:** `data/ohlcv.duckdb`
+- **Owner stage/domain:** `features_sector_rs` (`domains/features/industry_rs.py`)
+- **Primary key:** `(date, industry_group)` (index `idx_industry_rs_date`)
+- **Purpose:** PIT, adjusted-close, NSE-only Level 2 `industry_group` relative strength vs `UNIV_TOP1000` and parent `system_sector`. Includes `constituent_count`, `sparse_industry` (`< 5` members), `industry_ew_index`, `industry_return_1d`, `industry_vs_universe_rs`, `industry_vs_sector_rs`, `industry_member_rs_breadth`, `industry_breadth_above_ma`, `industry_rs_final` (null when sparse), and `fallback_sector_rs`.
+
 ---
 
 ## `data/control_plane.duckdb` — pipeline governance

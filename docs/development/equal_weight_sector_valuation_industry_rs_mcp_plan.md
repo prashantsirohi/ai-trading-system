@@ -20,12 +20,12 @@ This plan covers four connected workstreams identified during the 2026-12-24 rev
 
 ### Phasing & Priority
 
-| Phase | Workstream(s) | Scope | Risk / Rebuild Impact |
-| :--- | :--- | :--- | :--- |
-| **Phase 1** | A + D (Fixes) | Adjusted close & max-gap/dedup fixes in `universe_index.py` / `build_universe_index.py`; $t-1$ membership/weights in `valuation_index.py`; `sector_rs.py` adjusted close + NSE filter; MCP PIT & `StoreUnavailableError` fixes. | Full offline rebuild of `UNIV_TOP1000`, valuation tables, and RS artifacts (back up `ohlcv.duckdb` first). |
-| **Phase 2** | A + B | Consolidate `valuation_cycle_features` ownership; fix `sector_valuation_daily.pe_ttm` + add `pe_ttm_profitable_only`; add sectoral EW/MCAP price index series and coverage flags; fix `benchmark_index.py` routing/docstring. | Schema migration/update on valuation tables; downstream UI/MCP read alignment. |
-| **Phase 3** | C | Shared 3-level taxonomy helper; PIT adjusted-close Industry RS (`industry_ew_index`, `industry_vs_universe_rs`, `industry_vs_sector_rs`, breadth, `stock_vs_industry_rs`) persisted as daily history. | New read-model/Parquet artifacts; no execution-path mutation. |
-| **Phase 4** | D (New Tools) | Add `get_benchmark_index`, `get_sector_valuation`, and `get_industry_rs` to MCP, plus `schema_catalog.py`, `--self-test` probes, and `docs/reference/mcp_tools.md`. | Read-only surface additions only. |
+| Phase | Workstream(s) | Scope | Risk / Rebuild Impact | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **Phase 1** | A + D (Fixes) | Adjusted close & max-gap/dedup fixes in `universe_index.py` / `build_universe_index.py`; $t-1$ membership/weights in `valuation_index.py`; `sector_rs.py` adjusted close + NSE filter; MCP PIT & `StoreUnavailableError` fixes. | Full offline rebuild of `UNIV_TOP1000`, valuation tables, and RS artifacts (back up `ohlcv.duckdb` first). | Implemented & Verified (`62a3d8d`) |
+| **Phase 2** | A + B | Consolidate `valuation_cycle_features` ownership; fix `sector_valuation_daily.pe_ttm` + add `pe_ttm_profitable_only`; add sectoral EW/MCAP price index series and coverage flags; fix `benchmark_index.py` routing/docstring. | Schema migration/update on valuation tables; downstream UI/MCP read alignment. | Implemented & Verified (`62a3d8d`) |
+| **Phase 3** | C | Shared 3-level taxonomy helper; PIT adjusted-close Industry RS (`industry_ew_index`, `industry_vs_universe_rs`, `industry_vs_sector_rs`, breadth, `stock_vs_industry_rs`) persisted as daily history. | New read-model/Parquet artifacts; no execution-path mutation. | Implemented & Verified (`a11c817`) |
+| **Phase 4** | D (New Tools) | Add `get_benchmark_index`, `get_sector_valuation`, and `get_industry_rs` to MCP, plus `schema_catalog.py`, `--self-test` probes, and `docs/reference/mcp_tools.md`. | Read-only surface additions only. | Implemented & Verified (`e147102`) |
 
 ---
 
