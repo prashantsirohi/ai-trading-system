@@ -32,6 +32,7 @@ from ai_trading_system.interfaces.mcp.tools import (
 from ai_trading_system.interfaces.mcp.tools import patterns as patterns_tool
 from ai_trading_system.interfaces.mcp.tools import performance as performance_tool
 from ai_trading_system.interfaces.mcp.tools import governance as governance_tool
+from ai_trading_system.interfaces.mcp.tools import indices as indices_tool
 from ai_trading_system.interfaces.mcp.tools import lifecycle as lifecycle_tool
 from ai_trading_system.interfaces.mcp.tools import insights as insights_tool
 from ai_trading_system.interfaces.mcp.tools import (
@@ -239,6 +240,21 @@ def _tool_specs() -> list[tuple[str, Callable[..., Any], str]]:
             "get_sector_leadership",
             sector_leadership_tool.get_sector_leadership,
             "Latest-only sector relative-strength, momentum, rotation quadrant, earnings-leadership and valuation-cycle evidence from promoted artifacts and analytical stores.",
+        ),
+        (
+            "get_benchmark_index",
+            indices_tool.get_benchmark_index,
+            "Point-in-time benchmark index levels and diagnostics from _index_catalog (UNIV_TOP1000) or universe_index_daily (equal_weight / market_cap_weight).",
+        ),
+        (
+            "get_sector_valuation",
+            indices_tool.get_sector_valuation,
+            "Point-in-time sectoral valuation metrics, valuation-cycle bands (including pe_200dma), quality flags, and paired sectoral equal-weight and market-cap-weight price indices.",
+        ),
+        (
+            "get_industry_rs",
+            indices_tool.get_industry_rs,
+            "Point-in-time Level 2 industry_group relative strength vs UNIV_TOP1000 and parent system_sector, breadth, sparsity flags, and sector RS fallback.",
         ),
         (
             "get_fundamentals",
@@ -546,6 +562,24 @@ def run_self_test(context: McpContext, *, historical_as_of: str) -> int:
                 (
                     f"get_sector_leadership ({label})",
                     lambda a=as_of: sector_leadership_tool.get_sector_leadership(
+                        context, as_of=a, limit=5
+                    ),
+                ),
+                (
+                    f"get_benchmark_index ({label})",
+                    lambda a=as_of: indices_tool.get_benchmark_index(
+                        context, as_of=a, limit=5
+                    ),
+                ),
+                (
+                    f"get_sector_valuation ({label})",
+                    lambda a=as_of: indices_tool.get_sector_valuation(
+                        context, as_of=a, limit=5
+                    ),
+                ),
+                (
+                    f"get_industry_rs ({label})",
+                    lambda a=as_of: indices_tool.get_industry_rs(
                         context, as_of=a, limit=5
                     ),
                 ),

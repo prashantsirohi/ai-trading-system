@@ -152,7 +152,7 @@ def test_tool_names_are_unique_and_described() -> None:
     specs = server._tool_specs()
     names = [name for name, _, _ in specs]
     assert len(names) == len(set(names))
-    assert len(names) == 38
+    assert len(names) == 41
     for name, function, description in specs:
         assert callable(function), name
         assert len(description) > 40, name
@@ -184,6 +184,9 @@ def test_every_expected_tool_is_registered() -> None:
         "screen_fundamental_theses",
         "get_fundamental_lane_overview",
         "get_sector_leadership",
+        "get_benchmark_index",
+        "get_sector_valuation",
+        "get_industry_rs",
         "get_pipeline_run",
         "get_data_quality_status",
         "get_artifact_lineage",
@@ -223,7 +226,7 @@ def test_list_tools_needs_no_store(capsys: pytest.CaptureFixture[str]) -> None:
     assert server.main(["--list-tools"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["server"] == "ai-trading-system"
-    assert len(payload["tools"]) == 38
+    assert len(payload["tools"]) == 41
     assert set(payload["surfaces"]) == set(SURFACE_NAMES)
 
 

@@ -67,11 +67,14 @@ date and calculated calendar age; MCP reports stale or inconsistent evidence
 without reinterpreting policy.
 
 The `features_sector_rs` substage incrementally refreshes the existing
-`UNIV_TOP1000` benchmark through the decision date before sector RS. The refresh
-uses point-in-time monthly turnover membership and appends missing sessions;
+`UNIV_TOP1000` benchmark (adjusted-close, max-gap-guarded) through the decision
+date before sector RS and Level 2 `industry_group` RS (`ohlcv.duckdb:industry_rs_daily`).
+The refresh uses point-in-time monthly turnover membership and appends missing sessions;
 missing source sessions or insufficient price coverage fail before a fresh
 benchmark bar is written. Initial benchmark bootstrap remains an explicit offline
 build. This liquidity benchmark is separate from valuation universe indices.
+MCP exposes point-in-time `get_benchmark_index`, `get_sector_valuation`, and
+`get_industry_rs` over these operational `ohlcv.duckdb` tables.
 
 Operational ranking now enforces the same market-regime age boundary before
 using a snapshot: the newest source row must be within

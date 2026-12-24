@@ -81,7 +81,10 @@ unbounded latest-data request.
 | `get_market_snapshot` | Universe/shortlist summaries, regime, fundamental lane, sector leadership, freshness, run, and DQ orientation. | `EXACT`; sector leadership remains latest-only | composed |
 | `get_sector_overview` | Stage distribution per sector. | `EXACT` | governed stage observations |
 | `get_sector_constituents` | Symbols in a sector with stage, rank and market cap. | `EXACT` | governed stage observations; current master enrichment only for latest requests |
-| `get_sector_leadership` | Latest RS, momentum, quadrant, earnings, and valuation evidence. | `AS_OF_UNSUPPORTED` | promoted rank artifacts + `fundamentals.duckdb` |
+| `get_sector_leadership` | Latest RS, momentum, quadrant, earnings, and valuation evidence. | `AS_OF_UNSUPPORTED` | promoted rank artifacts + `ohlcv.duckdb:valuation_cycle_features` (canonical) + `fundamentals.duckdb:sector_earnings_leadership` |
+| `get_benchmark_index` | Benchmark index levels, returns, and coverage diagnostics. | `EXACT` | `ohlcv.duckdb:_index_catalog` + `_universe_index_diagnostics` or `universe_index_daily` |
+| `get_sector_valuation` | Sectoral valuation multiples, profitable-only P/E, cycle bands (`pe_200dma`), quality flags, and paired EW/MCAP price indices. | `EXACT` | `ohlcv.duckdb:sector_valuation_daily` + `ohlcv.duckdb:valuation_cycle_features` |
+| `get_industry_rs` | Level 2 `industry_group` RS vs `UNIV_TOP1000` and parent `system_sector`, breadth, sparsity flags, and fallback RS. | `EXACT` | `ohlcv.duckdb:industry_rs_daily` |
 | `get_fundamentals` | Five fundamental blocks. | `EXACT` | `screener_financials.db`, `fundamentals.duckdb` |
 | `get_fundamental_thesis` | Classification and daily shadow projection for one listing. | `EXACT` | fundamental thesis classification/projection |
 | `get_fundamental_thesis_history` | Historical projections joined to exact classifications. | `EXACT` | fundamental thesis classification/projection |
@@ -104,6 +107,12 @@ whenever a cap clipped the result.
 need distributions rather than individual securities should call
 `summarize_universe`, which returns the complete matched-set aggregates without
 transferring the capped rows.
+
+## Benchmark, sectoral valuation, and industry RS
+
+- `get_benchmark_index` reads `ohlcv.duckdb:_index_catalog` (with `_universe_index_diagnostics` when present) for `source="index_catalog"` (default `UNIV_TOP1000`), or `ohlcv.duckdb:universe_index_daily` for `source="valuation_index"` (`equal_weight` / `market_cap_weight`).
+- `get_sector_valuation` reads `ohlcv.duckdb:sector_valuation_daily` joined to canonical `ohlcv.duckdb:valuation_cycle_features` (`entity_type='sector'`). When `sector` and `from_date` are omitted it returns the latest cross-section on or before `as_of`; otherwise it returns an ascending history window.
+- `get_industry_rs` reads `ohlcv.duckdb:industry_rs_daily` (Level 2 `industry_group`). Sparse groups (`constituent_count < 5`) are excluded by default unless `include_sparse=True`, and always carry `fallback_sector_rs` from their parent `system_sector`.
 
 ## Performance evidence
 
