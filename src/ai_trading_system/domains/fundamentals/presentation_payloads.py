@@ -6,6 +6,8 @@ from typing import Any
 
 import pandas as pd
 
+from ai_trading_system.domains.features.universe_valuation import with_cycle_fields
+
 
 DEFAULT_PUBLISH_UNIVERSE_ID = "UNIV_TOP1000_MCAP"
 
@@ -13,7 +15,6 @@ DEFAULT_PUBLISH_UNIVERSE_ID = "UNIV_TOP1000_MCAP"
 def build_fundamental_sheet_payload(
     *,
     universe_valuation: pd.DataFrame | None,
-    valuation_cycle: pd.DataFrame | None,
     sector_dashboard: pd.DataFrame | None = None,
     sector_valuation: pd.DataFrame | None = None,
     universe_id: str = DEFAULT_PUBLISH_UNIVERSE_ID,
@@ -23,7 +24,6 @@ def build_fundamental_sheet_payload(
 
     chart_rows = _valuation_chart_rows(
         universe_valuation=_as_frame(universe_valuation),
-        valuation_cycle=_as_frame(valuation_cycle),
         universe_id=universe_id,
         years=years,
     )
@@ -59,7 +59,6 @@ def build_fundamental_dashboard_payload(
     compounders: pd.DataFrame | None = None,
     sector_earnings: pd.DataFrame | None = None,
     universe_valuation: pd.DataFrame | None = None,
-    valuation_cycle: pd.DataFrame | None = None,
     universe_id: str = DEFAULT_PUBLISH_UNIVERSE_ID,
     years: int = 5,
 ) -> dict[str, Any]:
@@ -68,7 +67,6 @@ def build_fundamental_dashboard_payload(
     payload = dict(base_payload or {})
     chart = _valuation_chart_rows(
         universe_valuation=_as_frame(universe_valuation),
-        valuation_cycle=_as_frame(valuation_cycle),
         universe_id=universe_id,
         years=years,
     )
@@ -159,75 +157,9 @@ def valuation_label(current_pe: float | None, avg_5y_pe: float | None) -> str:
 def _valuation_chart_rows(
     *,
     universe_valuation: pd.DataFrame,
-    valuation_cycle: pd.DataFrame,
     universe_id: str,
     years: int,
 ) -> pd.DataFrame:
-    valuation = universe_valuation.copy()
-    cycle = valuation_cycle.copy()
-    if not valuation.empty and "universe_id" in valuation.columns:
-        valuation = valuation.loc[valuation["universe_id"].astype(str).eq(universe_id)].copy()
-    if not cycle.empty:
-        if "entity_id" in cycle.columns:
-            cycle = cycle.loc[cycle["entity_id"].astype(str).eq(universe_id)].copy()
-        elif "universe_id" in cycle.columns:
-            cycle = cycle.loc[cycle["universe_id"].astype(str).eq(universe_id)].copy()
-    for frame in (valuation, cycle):
-        if not frame.empty and "date" in frame.columns:
-            frame.loc[:, "date"] = pd.to_datetime(frame["date"], errors="coerce")
-    if valuation.empty and cycle.empty:
-        return pd.DataFrame(
-            columns=[
-                "date",
-                "index_level",
-                "index_200dma",
-                "pe_ttm",
-                "pe_200dma",
-                "pe_5y_median",
-                "pe_percentile_5y",
-                "valuation_zone",
-                "pe_distance_from_200dma",
-                "loss_mcap_pct",
-            ]
-        )
-    columns_from_valuation = [
-        column
-        for column in ["date", "index_level_mcap_weight", "index_level", "loss_mcap_pct"]
-        if column in valuation.columns
-    ]
-    columns_from_cycle = [
-        column
-        for column in [
-            "date",
-            "pe_ttm",
-            "pe_200dma",
-            "pe_5y_median",
-            "pe_percentile_5y",
-            "valuation_zone",
-            "pe_distance_from_200dma",
-            "index_level",
-            "index_200dma",
-        ]
-        if column in cycle.columns
-    ]
-    base = valuation[columns_from_valuation].copy() if columns_from_valuation else pd.DataFrame()
-    extra = cycle[columns_from_cycle].copy() if columns_from_cycle else pd.DataFrame()
-    if base.empty:
-        merged = extra
-    elif extra.empty:
-        merged = base
-    else:
-        merged = base.merge(extra, on="date", how="outer", suffixes=("", "_cycle"))
-    if "index_level" not in merged.columns and "index_level_mcap_weight" in merged.columns:
-        merged.loc[:, "index_level"] = merged["index_level_mcap_weight"]
-    if "index_200dma" not in merged.columns and "index_level" in merged.columns:
-        merged.loc[:, "index_200dma"] = pd.to_numeric(merged["index_level"], errors="coerce").rolling(200, min_periods=20).mean()
-    merged.loc[:, "date"] = pd.to_datetime(merged["date"], errors="coerce")
-    merged = merged.sort_values("date").dropna(subset=["date"]).reset_index(drop=True)
-    if not merged.empty:
-        latest = merged["date"].max()
-        merged = merged.loc[merged["date"].ge(latest - pd.DateOffset(years=years))].copy()
-        merged.loc[:, "date"] = pd.to_datetime(merged["date"], errors="coerce").dt.strftime("%Y-%m-%d")
     ordered = [
         "date",
         "index_level",
@@ -240,6 +172,22 @@ def _valuation_chart_rows(
         "pe_distance_from_200dma",
         "loss_mcap_pct",
     ]
+    valuation = universe_valuation.copy()
+    if not valuation.empty and "universe_id" in valuation.columns:
+        valuation = valuation.loc[valuation["universe_id"].astype(str).eq(universe_id)].copy()
+    if valuation.empty:
+        return pd.DataFrame(columns=ordered)
+    merged = with_cycle_fields(valuation)
+    if "index_level" not in merged.columns and "index_level_mcap_weight" in merged.columns:
+        merged.loc[:, "index_level"] = merged["index_level_mcap_weight"]
+    merged["date"] = pd.to_datetime(merged["date"], errors="coerce")
+    merged = merged.sort_values("date").dropna(subset=["date"]).reset_index(drop=True)
+    if "index_200dma" not in merged.columns and "index_level" in merged.columns:
+        merged.loc[:, "index_200dma"] = pd.to_numeric(merged["index_level"], errors="coerce").rolling(200, min_periods=20).mean()
+    if not merged.empty:
+        latest = merged["date"].max()
+        merged = merged.loc[merged["date"].ge(latest - pd.DateOffset(years=years))].copy()
+        merged["date"] = merged["date"].dt.strftime("%Y-%m-%d")
     return merged[[column for column in ordered if column in merged.columns]].reset_index(drop=True)
 
 

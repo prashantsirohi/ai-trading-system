@@ -177,6 +177,43 @@ def valuation_zone(percentile: float | None) -> str:
     return "bubble_top_risk"
 
 
+def with_cycle_fields(universe: pd.DataFrame) -> pd.DataFrame:
+    """Add the PE-vs-200DMA distance (percent) and cycle signal to universe valuation rows."""
+
+    frame = universe.copy()
+    if frame.empty or not {"pe_ttm", "pe_200dma"}.issubset(frame.columns):
+        return frame
+    pe_200dma = pd.to_numeric(frame["pe_200dma"], errors="coerce")
+    frame["pe_distance_from_200dma"] = (
+        pd.to_numeric(frame["pe_ttm"], errors="coerce") / pe_200dma.where(pe_200dma.ne(0)) - 1.0
+    ) * 100.0
+    frame["cycle_signal"] = frame.apply(_cycle_signal, axis=1)
+    return frame
+
+
+def _cycle_signal(row: pd.Series) -> str:
+    zone = str(row.get("valuation_zone") or "unknown")
+    distance = _num(row.get("pe_distance_from_200dma"))
+    percentile = _num(row.get("pe_percentile_5y"))
+    if distance > 0 and percentile > 80:
+        return "expensive_bull_phase"
+    if distance < 0 and percentile < 25:
+        return "valuation_reset_bear_phase"
+    if distance > 0 and percentile < 40:
+        return "early_bull_recovery"
+    if distance < 0 and zone in {"late_bull", "bubble_top_risk"}:
+        return "top_risk_warning"
+    return "neutral"
+
+
+def _num(value) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return 0.0 if pd.isna(parsed) else parsed
+
+
 def _zscore(values: pd.Series, window: int, min_periods: int) -> pd.Series:
     mean = values.rolling(window, min_periods=min_periods).mean()
     std = values.rolling(window, min_periods=min_periods).std()
@@ -235,4 +272,5 @@ __all__ = [
     "load_universe_valuation_inputs",
     "refresh_universe_valuation_daily",
     "valuation_zone",
+    "with_cycle_fields",
 ]

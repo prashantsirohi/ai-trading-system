@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
+from ai_trading_system.domains.features.universe_valuation import with_cycle_fields
 from ai_trading_system.domains.publish.channels.weekly_pdf import charts, metrics
 from ai_trading_system.domains.publish.channels.weekly_pdf.data_loader import (
     WeeklyReportData,
@@ -116,13 +117,12 @@ def build_report(
         ranked=data.ranked_signals,
         breakouts=data.breakout_scan,
         universe_valuation=data.universe_valuation_daily,
-        valuation_cycle=data.valuation_cycle_features,
         patterns_best=patterns_best,
         fund_value_tech_overlap=fund_value_tech,
         candidate_tracker_current=data.candidate_tracker_current,
     )
     latest_universe = _latest_by_date(data.universe_valuation_daily, "date")
-    latest_valuation_cycle = _latest_by_date(data.valuation_cycle_features, "date")
+    latest_valuation_cycle = with_cycle_fields(latest_universe)
     top_sector_earnings = _sort_desc(data.sector_earnings_leadership, "sector_fundamental_score").head(12)
     clean_great_results, low_base_results = metrics.split_fundamental_results(data.great_results)
     great_results = _sort_desc(data.great_results, "insight_score").head(12)
@@ -130,8 +130,7 @@ def build_report(
     low_base_results = _sort_desc(low_base_results, "insight_score").head(12)
     turnarounds = _sort_desc(data.turnaround_candidates, "insight_score").head(12)
     compounders = _sort_desc(data.compounder_candidates, "insight_score").head(12)
-    valuation_source = latest_valuation_cycle if not latest_valuation_cycle.empty else latest_universe
-    valuation_interpretation = metrics.valuation_cycle_interpretation(valuation_source)
+    valuation_interpretation = metrics.valuation_cycle_interpretation(latest_universe)
     empty_sections = _empty_sections(
         volume_delivery=volume_delivery,
         volume_shockers=volume_shockers,
@@ -234,7 +233,6 @@ def build_report(
             "fundamental_sector_earnings": top_sector_earnings,
             "fundamental_sector_valuation": data.sector_valuation_daily,
             "fundamental_universe_valuation": data.universe_valuation_daily,
-            "fundamental_valuation_cycle": data.valuation_cycle_features,
         },
     )
 
@@ -276,7 +274,7 @@ def build_report(
             "turnarounds": int(len(turnarounds)),
             "compounders": int(len(compounders)),
             "sector_earnings": int(len(top_sector_earnings)),
-            "valuation_cycle": int(len(data.valuation_cycle_features)),
+            "valuation_cycle": int(len(latest_valuation_cycle)),
             "sector_rotation": int(len(sector_rotation_summary)),
             "stock_rotation": int(sum(len(frame) for frame in stock_rotation_groups.values())),
             "accumulation": int(len(accumulation_distribution["accumulation"])),
@@ -336,7 +334,6 @@ def _render_charts(
     ranked: pd.DataFrame,
     breakouts: pd.DataFrame,
     universe_valuation: pd.DataFrame,
-    valuation_cycle: pd.DataFrame,
     patterns_best: pd.DataFrame,
     fund_value_tech_overlap: pd.DataFrame,
     candidate_tracker_current: pd.DataFrame,
@@ -361,7 +358,6 @@ def _render_charts(
 
     valuation_path = charts.universe_valuation_cycle(
         universe_valuation,
-        valuation_cycle,
         chart_dir / "universe_valuation_cycle.png",
     )
     if valuation_path is not None:

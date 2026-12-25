@@ -104,10 +104,9 @@ def _build_live_dashboard_payload(project_root: Path) -> dict[str, Any] | None:
     if not fundamentals_db.exists():
         return None
     universe = _read_table(fundamentals_db, "universe_valuation_daily")
-    cycle = _read_table(fundamentals_db, "valuation_cycle_features")
     tags = _read_table(fundamentals_db, "company_insight_tags")
     sectors = _read_table(fundamentals_db, "sector_earnings_leadership")
-    if universe.empty and cycle.empty and tags.empty and sectors.empty:
+    if universe.empty and tags.empty and sectors.empty:
         return None
     great = _curated_tag_rows(tags, GREAT_RESULT_PRIORITY, score_name="great_result_score", limit=10)
     turnarounds = _curated_tag_rows(tags, TURNAROUND_PRIORITY, score_name="turnaround_score", limit=10)
@@ -121,7 +120,6 @@ def _build_live_dashboard_payload(project_root: Path) -> dict[str, Any] | None:
         compounders=compounders,
         sector_earnings=sector_top,
         universe_valuation=universe,
-        valuation_cycle=cycle,
         universe_id=DEFAULT_PUBLISH_UNIVERSE_ID,
         years=5,
     )

@@ -289,6 +289,17 @@ if [[ "$STAGE_SET" == "research" || "${CORE_RC:-1}" -eq 0 ]]; then
     || echo "[daily-shadow] warning: pattern_ranking publish failed (non-blocking)" >&2
 fi
 
+# 6b2. Sector / top-15 industry / universe Google Sheet tabs (non-blocking).
+if [[ "$STAGE_SET" == "research" || "${CORE_RC:-1}" -eq 0 ]]; then
+  MKTSTRUCT_ARGS=()
+  if [[ "$IS_LOCAL_PUBLISH" -eq 1 ]]; then
+    MKTSTRUCT_ARGS+=(--local-publish)
+  fi
+  "$PY" -m ai_trading_system.domains.publish.channels.market_structure \
+    ${MKTSTRUCT_ARGS[@]+"${MKTSTRUCT_ARGS[@]}"} \
+    || echo "[daily-shadow] warning: market_structure publish failed (non-blocking)" >&2
+fi
+
 # 6c. Optional non-blocking Daily AI Strategy Advisor (advisory/shadow only).
 #     Runs its own post-run gate and records SKIPPED when ADVISOR_RC != 0.
 if [[ "${AI_ADVISOR_ENABLED:-0}" == "1" ]]; then

@@ -287,8 +287,6 @@ def test_fundamentals_stage_exports_analytical_insight_artifacts(tmp_path: Path)
     assert "sector_valuation_latest" in artifact_types
     assert "universe_valuation_daily" in artifact_types
     assert "universe_valuation_latest" in artifact_types
-    assert "valuation_cycle_features" in artifact_types
-    assert "valuation_cycle_latest" in artifact_types
     assert "fundamental_dashboard_payload" in artifact_types
     assert (output_dir / "company_growth_features.csv").exists()
     assert (output_dir / "company_insight_tags.csv").exists()
@@ -299,7 +297,6 @@ def test_fundamentals_stage_exports_analytical_insight_artifacts(tmp_path: Path)
     assert (output_dir / "compounder_candidates.csv").exists()
     assert (output_dir / "compounder_candidates_latest.csv").exists()
     assert (output_dir / "sector_valuation_daily.csv").exists()
-    assert (output_dir / "valuation_cycle_latest.csv").exists()
     assert (output_dir / "fundamental_dashboard_payload.json").exists()
     assert result.metadata["fundamental_insights"]["status"] == "completed"
     assert result.metadata["fundamental_insights"]["company_growth_features"]["rows"] == 5

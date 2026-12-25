@@ -671,3 +671,27 @@ def test_sector_valuation_masks_negative_pe_computes_profitable_pe_and_paired_in
         conn.close()
     assert abs(float(row[0]) - 1155.0) < 1e-9
     assert abs(float(row[1]) - 1080.0) < 1e-9
+
+
+def test_load_prices_keeps_older_years_when_universe_has_grown(tmp_path: Path) -> None:
+    from ai_trading_system.domains.features.valuation_index import _load_prices
+
+    conn = duckdb.connect(str(tmp_path / "ohlcv.duckdb"))
+    conn.execute(
+        "CREATE TABLE _catalog (symbol_id TEXT, exchange TEXT, timestamp TIMESTAMP, close DOUBLE, adjusted_close DOUBLE)"
+    )
+    # The universe grows gradually from 10 to 40 symbols; one day is half loaded.
+    for offset in range(200):
+        day = pd.Timestamp("2019-01-01") + pd.Timedelta(days=offset)
+        symbols = 3 if offset == 150 else 10 + offset * 30 // 199
+        conn.executemany(
+            "INSERT INTO _catalog VALUES (?, 'NSE', ?, 100, 100)",
+            [(f"S{i}", day.to_pydatetime()) for i in range(symbols)],
+        )
+
+    dates = set(pd.to_datetime(_load_prices(conn, from_date=None, to_date=None)["date"]))
+    conn.close()
+
+    assert pd.Timestamp("2019-01-01") in dates
+    assert pd.Timestamp("2019-01-01") + pd.Timedelta(days=150) not in dates
+    assert len(dates) == 199

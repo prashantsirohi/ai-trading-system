@@ -13,18 +13,10 @@ def test_sheet_payload_filters_univ_top1000_and_latest_five_years() -> None:
     payload = build_fundamental_sheet_payload(
         universe_valuation=pd.DataFrame(
             [
-                {"universe_id": "UNIV_TOP1000_MCAP", "date": "2021-05-26", "index_level_mcap_weight": 900},
-                {"universe_id": "UNIV_TOP1000_MCAP", "date": "2021-05-27", "index_level_mcap_weight": 1000},
-                {"universe_id": "UNIV_TOP1000_MCAP", "date": "2026-05-27", "index_level_mcap_weight": 1500},
-                {"universe_id": "UNIV_TOP500_MCAP", "date": "2026-05-27", "index_level_mcap_weight": 9999},
-            ]
-        ),
-        valuation_cycle=pd.DataFrame(
-            [
-                {"entity_id": "UNIV_TOP1000_MCAP", "date": "2021-05-26", "pe_ttm": 20},
-                {"entity_id": "UNIV_TOP1000_MCAP", "date": "2021-05-27", "pe_ttm": 21},
-                {"entity_id": "UNIV_TOP1000_MCAP", "date": "2026-05-27", "pe_ttm": 35},
-                {"entity_id": "UNIV_TOP500_MCAP", "date": "2026-05-27", "pe_ttm": 100},
+                {"universe_id": "UNIV_TOP1000_MCAP", "date": "2021-05-26", "index_level_mcap_weight": 900, "pe_ttm": 20, "pe_200dma": 20},
+                {"universe_id": "UNIV_TOP1000_MCAP", "date": "2021-05-27", "index_level_mcap_weight": 1000, "pe_ttm": 21, "pe_200dma": 20},
+                {"universe_id": "UNIV_TOP1000_MCAP", "date": "2026-05-27", "index_level_mcap_weight": 1500, "pe_ttm": 35, "pe_200dma": 28},
+                {"universe_id": "UNIV_TOP500_MCAP", "date": "2026-05-27", "index_level_mcap_weight": 9999, "pe_ttm": 100, "pe_200dma": 90},
             ]
         ),
     )
@@ -32,6 +24,7 @@ def test_sheet_payload_filters_univ_top1000_and_latest_five_years() -> None:
     dates = [row["date"] for row in payload["chart_rows"]]
     assert dates == ["2021-05-27", "2026-05-27"]
     assert all(row.get("pe_ttm") != 100 for row in payload["chart_rows"])
+    assert payload["summary"]["PE distance from 200DMA"] == 25.0
 
 
 def test_sector_context_preserves_absolute_rank_and_filters_quadrant() -> None:

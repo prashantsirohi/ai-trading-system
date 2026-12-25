@@ -143,7 +143,7 @@ Feature/valuation tables co-located in `ohlcv.duckdb`:
 - **Database:** `data/ohlcv.duckdb`
 - **Owner stage/domain:** `features_valuation` (`domains/features/valuation_cycle.py`)
 - **Primary key:** `(entity_type, entity_id, date)`
-- **Purpose:** Canonical rolling valuation cycle bands for universe and sector entities (`entity_id = universe_id || ':' || sector_name` for sectors). Includes 3y/5y/10y P/E percentiles and z-scores, `pe_median_5y`, `pe_avg_5y`, `pe_200dma`, `pe_distance_from_200dma`, `valuation_zone`, and `cycle_signal`.
+- **Purpose:** Canonical rolling valuation cycle bands for universe and sector entities (`entity_id = universe_id || ':' || sector_name` for sectors). Includes 3y/5y/10y P/E percentiles and z-scores, `pe_median_5y`, `pe_avg_5y`, `pe_200dma`, `pe_distance_from_200dma`, `valuation_zone`, and `cycle_signal`. This is the only table of this name that code reads or writes: the former `fundamentals.duckdb` copy is retired (an existing file may still hold its old rows). Fundamentals reports (Sheets, Telegram, weekly PDF, UI) take universe PE from `fundamentals.duckdb:universe_valuation_daily`, whose profitable-only P/E and zone labels differ from this table's.
 
 ### Table: `industry_rs_daily`
 - **DDL source:** `domains/features/industry_rs.py` (`ensure_industry_rs_schema`)

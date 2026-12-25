@@ -279,31 +279,11 @@ def ensure_fundamentals_analytical_schema(conn: duckdb.DuckDBPyConnection) -> No
         )
         """
     )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS valuation_cycle_features (
-            entity_type VARCHAR NOT NULL,
-            entity_id VARCHAR NOT NULL,
-            date DATE NOT NULL,
-            pe_ttm DOUBLE,
-            pe_200dma DOUBLE,
-            pe_distance_from_200dma DOUBLE,
-            pe_5y_median DOUBLE,
-            pe_percentile_5y DOUBLE,
-            pe_zscore_5y DOUBLE,
-            valuation_zone VARCHAR,
-            cycle_signal VARCHAR,
-            created_at TIMESTAMP,
-            PRIMARY KEY (entity_type, entity_id, date)
-        )
-        """
-    )
     for statement in (
         "CREATE INDEX IF NOT EXISTS idx_company_growth_symbol_date ON company_growth_features(symbol, report_date)",
         "CREATE INDEX IF NOT EXISTS idx_company_tags_type_date ON company_insight_tags(insight_type, report_date)",
         "CREATE INDEX IF NOT EXISTS idx_sector_leadership_date ON sector_earnings_leadership(report_date)",
         "CREATE INDEX IF NOT EXISTS idx_universe_valuation_id_date ON universe_valuation_daily(universe_id, date)",
-        "CREATE INDEX IF NOT EXISTS idx_fund_valuation_cycle_entity_date ON valuation_cycle_features(entity_type, entity_id, date)",
     ):
         conn.execute(statement)
 

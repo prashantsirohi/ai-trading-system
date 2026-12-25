@@ -13,6 +13,7 @@ from ai_trading_system.domains.features.valuation_schema import ensure_valuation
 
 DEFAULT_UNIVERSES = ("UNIV_TOP500_MCAP", "UNIV_TOP1000_MCAP")
 MIN_SOURCE_DATE_COVERAGE_RATIO = 0.5
+SOURCE_DATE_WINDOW = 20  # sessions either side
 MAX_RETURN_GAP_DAYS = 7
 MIN_INDEX_USED_RATIO = 0.70
 MIN_SECTOR_CONSTITUENTS = 5
@@ -212,18 +213,21 @@ def _load_prices(conn: duckdb.DuckDBPyConnection, *, from_date: str | None, to_d
                 ORDER BY timestamp DESC
             ) = 1
         ),
-        eligible_dates AS (
-            SELECT date
+        date_counts AS (
+            SELECT date, COUNT(DISTINCT symbol) AS symbol_count
             FROM daily_raw
             GROUP BY date
-            HAVING COUNT(DISTINCT symbol) >= (
-                SELECT GREATEST(1, CEIL(MAX(symbol_count) * {MIN_SOURCE_DATE_COVERAGE_RATIO}))
-                FROM (
-                    SELECT COUNT(DISTINCT symbol) AS symbol_count
-                    FROM daily_raw
-                    GROUP BY date
-                )
-            )
+        ),
+        eligible_dates AS (
+            -- Sparse means sparse next to nearby sessions: the listed universe
+            -- more than doubles over history, so one global maximum would drop
+            -- every older year.
+            SELECT date
+            FROM date_counts
+            QUALIFY symbol_count >= CEIL({MIN_SOURCE_DATE_COVERAGE_RATIO} * MAX(symbol_count) OVER (
+                ORDER BY date
+                ROWS BETWEEN {SOURCE_DATE_WINDOW} PRECEDING AND {SOURCE_DATE_WINDOW} FOLLOWING
+            ))
         ),
         daily AS (
             SELECT daily_raw.*

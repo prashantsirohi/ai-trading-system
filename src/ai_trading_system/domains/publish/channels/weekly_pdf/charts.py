@@ -140,21 +140,16 @@ def rank_mover_bars(
         return None
 
 
-def universe_valuation_cycle(universe: pd.DataFrame, cycle: pd.DataFrame, output_path: Path) -> Optional[Path]:
+def universe_valuation_cycle(universe: pd.DataFrame, output_path: Path) -> Optional[Path]:
     """Three-panel PE cycle chart: index, PE moving average, and percentile bands."""
     valuation = universe if universe is not None else pd.DataFrame()
-    features = cycle if cycle is not None else pd.DataFrame()
-    if valuation.empty and features.empty:
+    if valuation.empty:
         return None
     try:
         if not valuation.empty and "date" in valuation.columns:
             valuation = valuation.copy()
             valuation.loc[:, "date"] = pd.to_datetime(valuation["date"], errors="coerce")
             valuation = valuation.dropna(subset=["date"]).sort_values("date")
-        if not features.empty and "date" in features.columns:
-            features = features.copy()
-            features.loc[:, "date"] = pd.to_datetime(features["date"], errors="coerce")
-            features = features.dropna(subset=["date"]).sort_values("date")
         fig, axes = plt.subplots(3, 1, figsize=_VALUATION_FIG_SIZE, sharex=True)
         if not valuation.empty:
             index_col = next((c for c in ("index_level_mcap_weight", "index_level_equal_weight", "index_level") if c in valuation.columns), None)
@@ -170,7 +165,7 @@ def universe_valuation_cycle(universe: pd.DataFrame, cycle: pd.DataFrame, output
                     )
             axes[0].set_title("Universe index vs 200DMA")
             axes[0].legend(loc="upper left", fontsize=8, frameon=False)
-        pe_source = features if not features.empty else valuation
+        pe_source = valuation
         if not pe_source.empty:
             axes[1].plot(pe_source["date"], pd.to_numeric(pe_source.get("pe_ttm"), errors="coerce"), color="#2ca02c", linewidth=1.2, label="Universe PE")
             if "pe_200dma" in pe_source.columns:
@@ -180,7 +175,7 @@ def universe_valuation_cycle(universe: pd.DataFrame, cycle: pd.DataFrame, output
                 axes[1].plot(pe_source["date"], pd.to_numeric(pe_source[median_col], errors="coerce"), color="#9467bd", linewidth=0.9, linestyle="--", label=median_col)
             axes[1].set_title("Universe PE cycle")
             axes[1].legend(loc="upper left", fontsize=8, frameon=False)
-        percentile_source = features if not features.empty and "pe_percentile_5y" in features.columns else valuation
+        percentile_source = valuation
         if not percentile_source.empty and "pe_percentile_5y" in percentile_source.columns:
             axes[2].plot(percentile_source["date"], pd.to_numeric(percentile_source["pe_percentile_5y"], errors="coerce"), color="#d62728", linewidth=1.2, label="PE percentile 5Y")
             for value, color in ((90, "#d62728"), (80, "#ff7f0e"), (20, "#2ca02c"), (10, "#1f77b4")):

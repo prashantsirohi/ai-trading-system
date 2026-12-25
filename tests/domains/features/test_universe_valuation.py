@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import pandas as pd
 
-from ai_trading_system.domains.features.universe_valuation import compute_universe_valuation_daily, valuation_zone
-from ai_trading_system.domains.features.valuation_cycle_features import compute_valuation_cycle_features
+from ai_trading_system.domains.features.universe_valuation import compute_universe_valuation_daily, valuation_zone, with_cycle_fields
 
 
 def test_universe_valuation_uses_profitable_pe_and_loss_mcap_pct() -> None:
@@ -35,14 +34,16 @@ def test_universe_valuation_uses_profitable_pe_and_loss_mcap_pct() -> None:
 
     result = compute_universe_valuation_daily(pd.DataFrame(rows))
     latest = result.sort_values("date").iloc[-1]
-    cycle = compute_valuation_cycle_features(result)
+    cycle = with_cycle_fields(result)
 
     assert round(float(latest["pe_ttm"]), 4) == round((1000 + 64) / 100, 4)
     assert round(float(latest["loss_mcap_pct"]), 4) == round(500 / (1000 + 64 + 500), 4)
     assert latest["pe_3y_median"] is not None
     assert latest["pe_percentile_3y"] is not None
     assert not cycle.empty
-    assert "pe_distance_from_200dma" in cycle.columns
+    last = cycle.sort_values("date").iloc[-1]
+    assert last["pe_distance_from_200dma"] == (last["pe_ttm"] / last["pe_200dma"] - 1.0) * 100.0
+    assert last["cycle_signal"] == "neutral" or last["cycle_signal"].endswith(("_phase", "_recovery", "_warning"))
 
 
 def test_valuation_zone_boundaries() -> None:

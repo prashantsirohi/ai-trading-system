@@ -14,7 +14,6 @@ from ai_trading_system.domains.features.company_growth_features import refresh_c
 from ai_trading_system.domains.features.company_insight_tags import refresh_company_insight_tags
 from ai_trading_system.domains.features.sector_earnings_leadership import refresh_sector_earnings_leadership_analytical
 from ai_trading_system.domains.features.universe_valuation import refresh_universe_valuation_daily
-from ai_trading_system.domains.features.valuation_cycle_features import refresh_fundamental_valuation_cycle_features
 from ai_trading_system.domains.fundamentals.presentation_payloads import (
     DEFAULT_PUBLISH_UNIVERSE_ID,
     build_fundamental_dashboard_payload,
@@ -97,12 +96,7 @@ def refresh_fundamental_insight_readmodels(
             from_date=from_date,
             to_date=to_date,
         )
-        cycle = refresh_fundamental_valuation_cycle_features(
-            fundamentals_db_path=resolved_fundamentals,
-            from_date=from_date,
-            to_date=to_date,
-        )
-        valuation_status = {"universe": asdict(universe), "cycle": asdict(cycle)}
+        valuation_status = {"universe": asdict(universe)}
     else:
         valuation_status = {"status": "skipped_missing_ohlcv_valuation_inputs"}
 
@@ -112,7 +106,6 @@ def refresh_fundamental_insight_readmodels(
             "company_growth_features": ("company_growth_features_resolved", "report_date", "company_growth_features.csv"),
             "company_insight_tags": ("company_insight_tags", "report_date", "company_insight_tags.csv"),
             "universe_valuation_daily": ("universe_valuation_daily", "date", "universe_valuation_daily.csv"),
-            "valuation_cycle_features": ("valuation_cycle_features", "date", "valuation_cycle_features.csv"),
         }
         for artifact_type, (table, date_col, filename) in exports.items():
             path = resolved_output / filename
@@ -140,7 +133,6 @@ def refresh_fundamental_insight_readmodels(
             sector_path=sector_path,
             sector_valuation_path=sector_valuation_path,
             universe_path=resolved_output / "universe_valuation_daily.csv",
-            cycle_path=resolved_output / "valuation_cycle_features.csv",
             output_dir=resolved_output,
         )
         artifacts.update({artifact_type: str(path) for artifact_type, path in curated_paths.items()})
@@ -150,13 +142,11 @@ def refresh_fundamental_insight_readmodels(
             tags_path=tags_path,
             sector_path=sector_path,
             universe_path=resolved_output / "universe_valuation_daily.csv",
-            cycle_path=resolved_output / "valuation_cycle_features.csv",
             growth_path=growth_path,
             great_latest_path=curated_paths.get("great_results_latest"),
             turnaround_latest_path=curated_paths.get("turnaround_candidates_latest"),
             compounder_latest_path=curated_paths.get("compounder_candidates_latest"),
             sector_latest_path=curated_paths.get("sector_earnings_latest"),
-            valuation_cycle_latest_path=curated_paths.get("valuation_cycle_latest"),
         )
         payload_path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
         artifacts["fundamental_dashboard_payload"] = str(payload_path)
@@ -342,7 +332,6 @@ def _export_curated_artifacts(
     sector_path: Path,
     sector_valuation_path: Path,
     universe_path: Path,
-    cycle_path: Path,
     output_dir: Path,
 ) -> dict[str, Path]:
     tags = _read_csv(tags_path)
@@ -373,11 +362,6 @@ def _export_curated_artifacts(
     path = output_dir / "universe_valuation_latest.csv"
     universe_latest.to_csv(path, index=False)
     paths["universe_valuation_latest"] = path
-
-    cycle_latest = _recent_by_date(_read_csv(cycle_path), "date", limit=500)
-    path = output_dir / "valuation_cycle_latest.csv"
-    cycle_latest.to_csv(path, index=False)
-    paths["valuation_cycle_latest"] = path
     return paths
 
 
@@ -421,30 +405,23 @@ def _build_dashboard_payload(
     tags_path: Path,
     sector_path: Path,
     universe_path: Path,
-    cycle_path: Path,
     growth_path: Path,
     great_latest_path: Path | None = None,
     turnaround_latest_path: Path | None = None,
     compounder_latest_path: Path | None = None,
     sector_latest_path: Path | None = None,
-    valuation_cycle_latest_path: Path | None = None,
 ) -> dict[str, Any]:
     tags = _read_csv(tags_path)
     sectors = _read_csv(sector_path)
     universe = _read_csv(universe_path)
-    cycle = _read_csv(cycle_path)
     growth = _read_csv(growth_path)
     universe_id = DEFAULT_PUBLISH_UNIVERSE_ID
     universe = universe.loc[universe["universe_id"].astype(str).eq(universe_id)].copy() if "universe_id" in universe.columns else universe
-    cycle = cycle.loc[cycle["entity_id"].astype(str).eq(universe_id)].copy() if "entity_id" in cycle.columns else cycle
     latest_universe = _latest_by_date(universe, "date")
     great_latest = _read_csv(great_latest_path) if great_latest_path else _curated_stock_tags(tags, GREAT_RESULT_PRIORITY, limit=100)
     turnaround_latest = _read_csv(turnaround_latest_path) if turnaround_latest_path else _curated_stock_tags(tags, TURNAROUND_PRIORITY, limit=100)
     compounder_latest = _read_csv(compounder_latest_path) if compounder_latest_path else _curated_stock_tags(tags, COMPOUNDER_PRIORITY, limit=100)
     sector_latest = _read_csv(sector_latest_path) if sector_latest_path else _latest_by_date(sectors, "report_date")
-    cycle_latest = _read_csv(valuation_cycle_latest_path) if valuation_cycle_latest_path else _recent_by_date(cycle, "date", limit=500)
-    if "entity_id" in cycle_latest.columns:
-        cycle_latest = cycle_latest.loc[cycle_latest["entity_id"].astype(str).eq(universe_id)].copy()
     summary = {
         "company_growth_rows": int(len(growth)),
         "insight_tag_rows": int(len(tags)),
@@ -463,14 +440,13 @@ def _build_dashboard_payload(
         row = latest_universe.sort_values("date").tail(1).iloc[0].to_dict()
         universe_payload = {key: _json_scalar(value) for key, value in row.items()}
     base_payload = {
-        "run_date": str(run_date or _max_date([universe, cycle, sectors, tags]) or ""),
+        "run_date": str(run_date or _max_date([universe, sectors, tags]) or ""),
         "summary": summary,
         "universe": universe_payload,
         "top_great_results": _records(great_latest.head(20)),
         "top_turnarounds": _records(turnaround_latest.head(20)),
         "top_compounders": _records(compounder_latest.head(20)),
         "sector_earnings_leadership": _records(sector_latest.head(20)),
-        "valuation_chart": _records(cycle_latest),
     }
     compact = build_fundamental_dashboard_payload(
         base_payload=base_payload,
@@ -479,7 +455,6 @@ def _build_dashboard_payload(
         compounders=compounder_latest,
         sector_earnings=sector_latest,
         universe_valuation=universe,
-        valuation_cycle=cycle,
         universe_id=universe_id,
         years=5,
     )

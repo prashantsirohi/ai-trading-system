@@ -259,7 +259,6 @@ def test_build_publish_datasets_loads_fundamental_artifacts_and_dashboard_payloa
         "sector_earnings_leadership",
         "sector_valuation_daily",
         "universe_valuation_daily",
-        "valuation_cycle_features",
     ):
         path = tmp_path / f"{artifact_type}.csv"
         path.write_text("symbol,insight_score\nAAA,88\n", encoding="utf-8")

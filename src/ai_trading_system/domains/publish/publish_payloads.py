@@ -34,8 +34,6 @@ DEFAULT_FUNDAMENTAL_ARTIFACT_TYPES = frozenset(
         "sector_valuation_latest",
         "universe_valuation_daily",
         "universe_valuation_latest",
-        "valuation_cycle_features",
-        "valuation_cycle_latest",
         "fundamental_dashboard_payload",
     }
 )

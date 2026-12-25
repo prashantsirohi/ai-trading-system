@@ -79,7 +79,6 @@ def get_sector_leadership(
         )
     artifact_rows, notes = _promoted_sector_artifacts(ctx)
     merged = {_key(row["sector_name"]): row for row in artifact_rows}
-    loaded_canonical_valuation = False
     try:
         with ctx.ohlcv() as conn:
             if _exists(conn, "valuation_cycle_features"):
@@ -99,7 +98,6 @@ def get_sector_leadership(
                     seen_sectors.add(sector_key)
                     target = merged.setdefault(sector_key, {"sector_name": sector_name})
                     target["valuation"] = record
-                loaded_canonical_valuation = bool(seen_sectors)
     except StoreUnavailableError:
         notes.append("ohlcv.duckdb is unavailable; canonical sector valuation cycles were omitted.")
 
@@ -114,17 +112,8 @@ def get_sector_leadership(
                 for record in earnings:
                     target = merged.setdefault(_key(record.get("sector_name")), {"sector_name": record.get("sector_name")})
                     target["earnings"] = record
-            if not loaded_canonical_valuation and _exists(conn, "valuation_cycle_features"):
-                valuation = _records(conn.execute(
-                    """SELECT * FROM valuation_cycle_features
-                       WHERE UPPER(entity_type)='SECTOR'
-                         AND date=(SELECT MAX(date) FROM valuation_cycle_features WHERE UPPER(entity_type)='SECTOR')"""
-                ).fetchdf())
-                for record in valuation:
-                    target = merged.setdefault(_key(record.get("entity_id")), {"sector_name": record.get("entity_id")})
-                    target["valuation"] = record
     except StoreUnavailableError:
-        notes.append("fundamentals.duckdb is unavailable; sector earnings and fallback valuation blocks were omitted.")
+        notes.append("fundamentals.duckdb is unavailable; sector earnings blocks were omitted.")
     rows = list(merged.values())[: max(1, min(int(limit), 500))]
     for row in rows:
         dashboard = row.get("sector_dashboard") or {}

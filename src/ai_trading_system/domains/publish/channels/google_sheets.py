@@ -59,6 +59,9 @@ OPERATOR_TAB_ORDER = [
     "04_Sector_Leadership",
     "05_Market_Breadth",
     PATTERN_RANKING_SHEET,
+    "07_Sectors",
+    "08_Industries_Top15",
+    "10_Universe",
 ]
 
 
@@ -645,7 +648,6 @@ def publish_fundamental_dashboard(datasets: dict[str, object]) -> bool:
     if not isinstance(payload, dict):
         payload = build_fundamental_sheet_payload(
             universe_valuation=_first_frame(datasets, "universe_valuation_latest", "universe_valuation_daily"),
-            valuation_cycle=_first_frame(datasets, "valuation_cycle_latest", "valuation_cycle_features"),
             sector_dashboard=_first_frame(datasets, "sector_dashboard"),
             sector_valuation=_first_frame(datasets, "sector_valuation_latest", "sector_valuation_daily"),
             universe_id=universe_id,
@@ -793,10 +795,6 @@ def _fundamental_dashboard_frames(datasets: dict[str, object]) -> dict[str, pd.D
         ]),
         "SECTOR_VALUATION": _latest_by_date(_first_frame(datasets, "sector_valuation_latest", "sector_valuation_daily"), "date"),
         "UNIVERSE_VALUATION": _recent_by_date(_first_frame(datasets, "universe_valuation_latest", "universe_valuation_daily"), "date", limit=500),
-        "VALUATION_CYCLE": _select_columns(_recent_by_date(_first_frame(datasets, "valuation_cycle_latest", "valuation_cycle_features"), "date", limit=500), [
-            "date", "entity_id", "universe_id", "pe_ttm", "pe_200dma", "pe_percentile_5y",
-            "pe_zscore_5y", "valuation_zone", "index_level", "index_200dma", "pe_distance_from_200dma", "cycle_signal",
-        ]),
     }
 
 

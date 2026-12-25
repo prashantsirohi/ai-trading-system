@@ -70,7 +70,6 @@ Under `data/pipeline_runs/<run_id>/fundamentals/attempt_<n>/`:
 | `company_insight_tags` (optional) | `company_insight_tags.csv` | Derived turnaround / great-result / compounder tags from `fundamentals.duckdb`. |
 | `sector_earnings_leadership` (optional) | `sector_earnings_leadership.csv` | Sector growth, breadth, margin, and insight-count leadership metrics. |
 | `universe_valuation_daily` (optional) | `universe_valuation_daily.csv` | Universe PE, PE moving average/median bands, percentiles, and loss-market-cap context. |
-| `valuation_cycle_features` (optional) | `valuation_cycle_features.csv` | Market-cycle signals derived from universe valuation history. |
 
 Skip path: when the scores CSV is missing, the stage writes only `fundamental_summary.json` with `status="skipped_missing_snapshot"` (`fundamentals.py:44`–`68`).
 

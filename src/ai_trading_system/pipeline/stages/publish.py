@@ -56,8 +56,6 @@ FUNDAMENTAL_ARTIFACT_TYPES = frozenset(
         "sector_valuation_latest",
         "universe_valuation_daily",
         "universe_valuation_latest",
-        "valuation_cycle_features",
-        "valuation_cycle_latest",
         "fundamental_dashboard_payload",
     }
 )
@@ -861,8 +859,6 @@ class PublishStage:
                 "sector_valuation_latest",
                 "universe_valuation_daily",
                 "universe_valuation_latest",
-                "valuation_cycle_features",
-                "valuation_cycle_latest",
             )
         ) or bool(datasets.get("fundamental_dashboard_payload"))
         if has_fundamentals and bool(context.params.get("publish_raw_fundamental_sheets", False)):

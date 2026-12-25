@@ -58,18 +58,10 @@ def test_publish_fundamental_dashboard_writes_single_valuation_tab(monkeypatch) 
             },
             "universe_valuation_daily": pd.DataFrame(
                 [
-                    {"universe_id": "UNIV_TOP1000_MCAP", "date": "2021-05-26", "index_level_mcap_weight": 900, "loss_mcap_pct": 0.04},
-                    {"universe_id": "UNIV_TOP1000_MCAP", "date": "2021-05-27", "index_level_mcap_weight": 1000, "loss_mcap_pct": 0.05},
-                    {"universe_id": "UNIV_TOP1000_MCAP", "date": "2026-05-27", "index_level_mcap_weight": 1500, "loss_mcap_pct": 0.06},
-                    {"universe_id": "UNIV_TOP500_MCAP", "date": "2026-05-27", "index_level_mcap_weight": 1200, "loss_mcap_pct": 0.02},
-                ]
-            ),
-            "valuation_cycle_features": pd.DataFrame(
-                [
-                    {"entity_id": "UNIV_TOP1000_MCAP", "date": "2021-05-26", "pe_ttm": 20, "pe_200dma": 19, "pe_5y_median": 18, "pe_percentile_5y": 40},
-                    {"entity_id": "UNIV_TOP1000_MCAP", "date": "2021-05-27", "pe_ttm": 21, "pe_200dma": 19, "pe_5y_median": 18, "pe_percentile_5y": 50},
-                    {"entity_id": "UNIV_TOP1000_MCAP", "date": "2026-05-27", "pe_ttm": 35, "pe_200dma": 33, "pe_5y_median": 28, "pe_percentile_5y": 74},
-                    {"entity_id": "UNIV_TOP500_MCAP", "date": "2026-05-27", "pe_ttm": 40, "pe_200dma": 38, "pe_5y_median": 30, "pe_percentile_5y": 90},
+                    {"universe_id": "UNIV_TOP1000_MCAP", "date": "2021-05-26", "index_level_mcap_weight": 900, "loss_mcap_pct": 0.04, "pe_ttm": 20, "pe_200dma": 19, "pe_5y_median": 18, "pe_percentile_5y": 40},
+                    {"universe_id": "UNIV_TOP1000_MCAP", "date": "2021-05-27", "index_level_mcap_weight": 1000, "loss_mcap_pct": 0.05, "pe_ttm": 21, "pe_200dma": 19, "pe_5y_median": 18, "pe_percentile_5y": 50},
+                    {"universe_id": "UNIV_TOP1000_MCAP", "date": "2026-05-27", "index_level_mcap_weight": 1500, "loss_mcap_pct": 0.06, "pe_ttm": 35, "pe_200dma": 33, "pe_5y_median": 28, "pe_percentile_5y": 74},
+                    {"universe_id": "UNIV_TOP500_MCAP", "date": "2026-05-27", "index_level_mcap_weight": 1200, "loss_mcap_pct": 0.02, "pe_ttm": 40, "pe_200dma": 38, "pe_5y_median": 30, "pe_percentile_5y": 90},
                 ]
             ),
             "sector_dashboard": pd.DataFrame(

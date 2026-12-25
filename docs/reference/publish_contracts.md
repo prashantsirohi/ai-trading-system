@@ -70,7 +70,9 @@ Authentication order in `_authenticate` (`google_sheets_manager.py:61-100`):
 
 Scopes (`google_sheets_manager.py:28-31`): `https://www.googleapis.com/auth/spreadsheets`, `https://www.googleapis.com/auth/drive`.
 
-The spreadsheet ID comes from `GOOGLE_SPREADSHEET_ID` (`google_sheets.py:20-25`, `runtime_config.py:79`). The visible operator workbook is `00_Today`, `02_Watchlist_Current`, `03_Portfolio`, `04_Sector_Leadership`, `05_Market_Breadth` and `06_Pattern_Ranking` (plus the user's own note tabs); every other tab the code wrote is hidden when dashboard publish runs. Nothing is deleted.
+The spreadsheet ID comes from `GOOGLE_SPREADSHEET_ID` (`google_sheets.py:20-25`, `runtime_config.py:79`). `domains/publish/channels/market_structure.py::main` also runs non-blocking from `scripts/run_daily_shadow.sh` and rewrites `07_Sectors` (sector valuation, returns and RS), `08_Industries_Top15` (top 15 industry groups by RS with all their universe members) and `10_Universe` (`UNIV_TOP1000` returns, universe PE, last 60 sessions). A tab whose source data is missing is skipped, not overwritten; `--local-publish` writes CSVs to `<data root>/market_structure/`.
+
+The visible operator workbook is `00_Today`, `02_Watchlist_Current`, `03_Portfolio`, `04_Sector_Leadership`, `05_Market_Breadth`, `06_Pattern_Ranking`, `07_Sectors`, `08_Industries_Top15` and `10_Universe` (plus the user's own note tabs); every other tab the code wrote is hidden when dashboard publish runs. Nothing is deleted.
 
 ### Telegram (`channels/telegram.py`)
 

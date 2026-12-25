@@ -55,7 +55,6 @@ class WeeklyReportData:
     sector_earnings_leadership: pd.DataFrame = field(default_factory=pd.DataFrame)
     sector_valuation_daily: pd.DataFrame = field(default_factory=pd.DataFrame)
     universe_valuation_daily: pd.DataFrame = field(default_factory=pd.DataFrame)
-    valuation_cycle_features: pd.DataFrame = field(default_factory=pd.DataFrame)
     fundamental_dashboard_payload: Dict[str, Any] = field(default_factory=dict)
     watchlist_candidates: pd.DataFrame = field(default_factory=pd.DataFrame)
     quarterly_result_scores: pd.DataFrame = field(default_factory=pd.DataFrame)
@@ -159,7 +158,6 @@ def load_report_data(
         sector_earnings_leadership=_first_dataset_frame(datasets, "sector_earnings_latest", "sector_earnings_leadership"),
         sector_valuation_daily=_first_dataset_frame(datasets, "sector_valuation_latest", "sector_valuation_daily"),
         universe_valuation_daily=_first_dataset_frame(datasets, "universe_valuation_latest", "universe_valuation_daily"),
-        valuation_cycle_features=_first_dataset_frame(datasets, "valuation_cycle_latest", "valuation_cycle_features"),
         fundamental_dashboard_payload=dict(fundamental_dashboard_payload) if isinstance(fundamental_dashboard_payload, dict) else {},
         watchlist_candidates=_first_dataset_frame(datasets, "watchlist_candidates_latest", "watchlist_candidates"),
         quarterly_result_scores=_first_dataset_frame(datasets, "quarterly_result_scores_latest", "quarterly_result_scores"),

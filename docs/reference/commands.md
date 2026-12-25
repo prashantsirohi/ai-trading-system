@@ -133,6 +133,12 @@ PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.ingest.nse_mcp_va
 PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.ingest.nse_mcp_validator backup-preview --date 2026-12-18 --symbols RELIANCE,TCS
 ```
 
+Sector, top-15 industry and universe tabs (`07_Sectors`, `08_Industries_Top15`, `10_Universe`; `--local-publish` writes CSVs instead):
+
+```bash
+PYTHONPATH=src ./.venv/bin/python -m ai_trading_system.domains.publish.channels.market_structure
+```
+
 Research-only `06_Pattern_Ranking` tab (Late S1 / S2 + Base & 3W Continuation patterns; `--local-publish` skips Google Sheets):
 
 ```bash
