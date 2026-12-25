@@ -927,7 +927,7 @@ def run_refresh(
                             target
                         )
                         item.update(
-                            sector=classification.sector,
+                            sector=classification.industry_group,
                             industry=classification.industry,
                         )
                         report["results"][symbol] = {

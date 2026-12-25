@@ -177,7 +177,8 @@ class BSEProfileClient:
         industry_group = str(payload.get("IGroup") or "").strip()
         industry_subgroup = str(payload.get("ISubGroup") or payload.get("Industry") or "").strip()
         industry = industry_subgroup or industry_group or industry_new
-        if sector.upper() in UNKNOWN_CLASSIFICATIONS or industry.upper() in UNKNOWN_CLASSIFICATIONS:
+        # symbols.sector holds the IGroup level, so it must be present too.
+        if any(value.upper() in UNKNOWN_CLASSIFICATIONS for value in (sector, industry_group, industry)):
             raise RuntimeError(f"BSE profile lacks usable classification for {target.symbol_id}")
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
         return BSEClassification(
@@ -495,6 +496,7 @@ def _prepare_discovered_candidates(
             or classification.security_id != security_id
             or classification.isin != isin
             or classification.sector.upper() in UNKNOWN_CLASSIFICATIONS
+            or classification.industry_group.upper() in UNKNOWN_CLASSIFICATIONS
             or classification.industry.upper() in UNKNOWN_CLASSIFICATIONS
             or classification.source != "BSE_COMHEADERNEW"
             or len(classification.raw_payload_hash) != 64
@@ -580,7 +582,8 @@ def apply_discovered_master_candidates(
                 "lot_size": 1,
                 "tick_size": None,
                 "freeze_quantity": None,
-                "sector": str(classification.get("sector") or "").strip(),
+                # Not BSE "Sector", which is the broad macro label.
+                "sector": str(classification.get("industry_group") or "").strip(),
                 "industry": str(classification.get("industry") or "").strip(),
                 "nse_symbol": None,
                 "bse_symbol": symbol,
@@ -662,7 +665,7 @@ def apply_bse_classifications(
                 SET sector = ?, industry = ?, last_updated = ?
                 WHERE symbol_id = ? AND exchange = ? AND security_id = ?
                 """,
-                [item.sector, item.industry, timestamp, item.symbol_id, item.exchange, item.security_id],
+                [item.industry_group, item.industry, timestamp, item.symbol_id, item.exchange, item.security_id],
             )
             if cursor.rowcount != 1:
                 raise RuntimeError(f"Classification target changed during onboarding: {item.symbol_id}")
@@ -693,21 +696,17 @@ def apply_bse_classifications(
                     item.raw_payload_hash, timestamp,
                 ],
             )
-            mapping = conn.execute(
-                """
-                UPDATE sector_mapping
-                SET system_sector = ?, last_updated = ?
-                WHERE industry = ?
-                """,
-                [item.sector, timestamp, item.sector],
-            )
-            if mapping.rowcount == 0:
+            # Only add unknown groups: an existing system_sector is curated.
+            mapped = conn.execute(
+                "SELECT 1 FROM sector_mapping WHERE industry = ?", [item.industry_group]
+            ).fetchone()
+            if mapped is None:
                 conn.execute(
                     """
                     INSERT INTO sector_mapping (industry, system_sector, last_updated)
                     VALUES (?, ?, ?)
                     """,
-                    [item.sector, item.sector, timestamp],
+                    [item.industry_group, item.industry_group, timestamp],
                 )
         conn.commit()
     except Exception:

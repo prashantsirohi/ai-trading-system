@@ -187,16 +187,33 @@ def test_apply_bse_classification_preserves_lineage(tmp_path: Path) -> None:
         ).fetchone()
         mapping = conn.execute(
             "SELECT system_sector FROM sector_mapping WHERE industry = ?",
-            ["Industrials"],
+            ["Industrial Manufacturing"],
         ).fetchone()
     finally:
         conn.close()
     assert updated == 1
-    assert symbol == ("Industrials", "Industrial Products")
+    assert symbol == ("Industrial Manufacturing", "Industrial Products")
     assert lineage == (
         "BSE_COMHEADERNEW", "Capital Goods", "Industrial Manufacturing", "Industrial Products"
     )
-    assert mapping == ("Industrials",)
+    assert mapping == ("Industrial Manufacturing",)
+
+
+def test_apply_bse_classification_keeps_existing_system_sector(tmp_path: Path) -> None:
+    master_path, _ = _create_runtime(tmp_path)
+    conn = sqlite3.connect(master_path)
+    with conn:
+        conn.execute("INSERT INTO sector_mapping VALUES ('Industrial Manufacturing', 'Industrial', NULL)")
+    conn.close()
+
+    apply_bse_classifications(master_path, [_classification()])
+
+    conn = sqlite3.connect(master_path)
+    try:
+        mapping = conn.execute("SELECT industry, system_sector FROM sector_mapping").fetchall()
+    finally:
+        conn.close()
+    assert mapping == [("Industrial Manufacturing", "Industrial")]
 
 
 def test_apply_bse_classification_supports_legacy_nonunique_sector_mapping(tmp_path: Path) -> None:
@@ -226,7 +243,7 @@ def test_apply_bse_classification_supports_legacy_nonunique_sector_mapping(tmp_p
     finally:
         conn.close()
     assert updated == 1
-    assert mapping == [("Industrials", "Industrials")]
+    assert mapping == [("Industrial Manufacturing", "Industrial Manufacturing")]
 
 
 def test_preview_is_read_only_and_lists_complete_workflow(tmp_path: Path) -> None:
@@ -411,7 +428,7 @@ def test_apply_discovered_master_candidates_inserts_without_replacement(tmp_path
         conn.close()
     assert inserted == 1
     assert row == (
-        "ONLYNEW", "500111", "BSE", "INENEW01010", "Industrials",
+        "ONLYNEW", "500111", "BSE", "INENEW01010", "Industrial Manufacturing",
         "Industrial Products", None, "ONLYNEW",
     )
 

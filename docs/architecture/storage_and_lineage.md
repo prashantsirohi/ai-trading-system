@@ -388,8 +388,11 @@ second OHLCV writer. Before its other mutations it creates
 `$DATA_ROOT/backups/symbol-onboarding-<UTC>/`, using SQLite's backup API for
 `masterdata.db` and the canonical Screener store and copying only pre-existing
 target feature Parquet files. Official BSE profile classifications are current
-master state in `symbols.sector`/`symbols.industry`; their source URL, observed
-taxonomy, and payload hash are retained in `symbol_classification`. Apply-mode
+master state in `symbols.sector`/`symbols.industry`: `sector` holds BSE's
+`IGroup` level (never its broad `Sector` label) and `industry` the sub-group.
+Their source URL, the full observed taxonomy, and the payload hash are retained
+in `symbol_classification`. An existing `sector_mapping` row is never
+overwritten. Apply-mode
 reports are written beneath `$REPORTS_ROOT/symbol_onboarding/`. Preview opens
 the canonical stores read-only and creates neither backups nor reports.
 Pre-master `--discover-missing` preview reads only `masterdata.db` plus official

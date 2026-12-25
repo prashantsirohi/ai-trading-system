@@ -162,7 +162,7 @@ def runtime(tmp_path, monkeypatch):
             "Industrials",
             "Machinery",
             "",
-            "",
+            "Industrial Manufacturing",
             "",
             "BSE",
             "https://example.test",
@@ -199,6 +199,10 @@ def test_retry_after_master_insert_and_success_cadence(tmp_path, monkeypatch):
 
     result = refresh.run_refresh(**kwargs, apply=True, nse_runner=fail)
     assert result["status"] == "failed"
+    with sqlite3.connect(paths.master_db_path) as conn:
+        assert conn.execute("SELECT sector FROM symbols").fetchall() == [
+            ("Industrial Manufacturing",)
+        ]
     state_path = paths.stage_store_dir / "universe_refresh/state.json"
     state = json.loads(state_path.read_text())
     assert state["last_success"] is None and "NEWCO" in state["pending"]
