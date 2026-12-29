@@ -35,7 +35,11 @@ FIXTURE_SYMBOL_RE = re.compile(r"^(?:BASE|DRIFT|REC|OLD|R|T|SYM)\d+$|^(?:AAA|BBB
 
 
 def _latest_attempt_per_date(pipeline_runs_dir: Path, *, project_root=None, current_run_id=None):
-    """Resolve promoted evidence from completed producers; never scan files."""
+    """Resolve promoted evidence from completed producers; never scan files.
+
+    The cohort is ``ranked_universe``: ``ranked_signals`` is cut to the regime
+    profile's ``rank_top_n``. Attempts without a universe artifact fall back to it.
+    """
     import duckdb
     from ai_trading_system.platform.db.paths import resolve_artifact_path
     from ai_trading_system.pipeline.contracts import compute_file_hash
@@ -51,11 +55,12 @@ def _latest_attempt_per_date(pipeline_runs_dir: Path, *, project_root=None, curr
                JOIN pipeline_stage_run s ON s.run_id = a.run_id
                     AND s.stage_name = a.stage_name AND s.attempt_number = a.attempt_number
                WHERE a.lifecycle_status = 'promoted' AND s.status = 'completed'
-                 AND ((a.stage_name = 'rank' AND a.artifact_type = 'ranked_signals')
+                 AND ((a.stage_name = 'rank' AND a.artifact_type IN ('ranked_universe', 'ranked_signals'))
                    OR (a.stage_name = 'publish' AND a.artifact_type = 'watchlist_buckets'))
                  AND (r.status IN ('completed', 'completed_with_dq_relaxations', 'completed_with_opportunity_errors')
                       OR (r.run_id = ? AND r.status = 'running'))
-               ORDER BY r.run_date DESC, r.started_at DESC, a.attempt_number DESC, a.created_at DESC""",
+               ORDER BY r.run_date DESC, r.started_at DESC, a.attempt_number DESC,
+                        (a.artifact_type = 'ranked_universe') DESC, a.created_at DESC""",
             [current_run_id],
         ).fetchall()
     result, buckets = {}, {}
@@ -257,7 +262,7 @@ def run_backfill(
         by_date = {d: v for d, v in by_date.items() if d in set(only_dates)}
 
     if not by_date:
-        logger.info("perf_tracker backfill: no ranked_signals.csv files found")
+        logger.info("perf_tracker backfill: no rank artifacts found")
         return {"dates_processed": 0, "rows_upserted": 0}
 
     frames: list[pd.DataFrame] = []

@@ -21,8 +21,11 @@ uses `run_historical_backfill` with an explicit research OHLCV source.
 ## Input data
 
 The operational backfill reads the domain control-plane DB read-only. It accepts
-only promoted `ranked_signals` and `watchlist_buckets` artifacts whose producing
-attempt completed. Parent runs must have completed (including completed with
+only promoted `ranked_universe`, `ranked_signals` and `watchlist_buckets`
+artifacts whose producing attempt completed. The cohort is the full
+`ranked_universe` (every ranked symbol, including ones with rejection reasons);
+`ranked_signals` is cut to the regime profile's `rank_top_n` and is used only
+when an attempt has no universe artifact. Parent runs must have completed (including completed with
 DQ/opportunity warnings), except the explicitly supplied current running run.
 For each run date it chooses the latest registered rank run/attempt; optional
 buckets come from a completed promoted publish attempt in that same run, even

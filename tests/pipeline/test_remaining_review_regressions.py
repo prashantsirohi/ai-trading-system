@@ -189,3 +189,38 @@ def test_performance_backfill_persists_lineage_policy_and_archives_replaced_rows
         assert conn.execute("SELECT COUNT(*) FROM rank_cohort_performance_history").fetchone()[0] == 1
         conn.execute("UPDATE rank_cohort_performance SET return_policy_version = NULL")
         assert conn.execute("SELECT COUNT(*) FROM rank_cohort_performance_trusted").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("with_universe", [True, False])
+def test_performance_tracker_records_the_full_universe_not_the_regime_shortlist(tmp_path, with_universe):
+    """ranked_signals is capped at the regime's rank_top_n; the cohort must not be."""
+    from ai_trading_system.research.perf_tracker.schema import open_research_db
+    registry = RegistryStore(tmp_path)
+    run_id = "pipeline-2026-05-01-capped"
+    registry.create_run(run_id, "daily", "2026-05-01")
+    sid = registry.start_stage(run_id, "rank", 1)
+    out = tmp_path / "data" / "pipeline_runs" / run_id / "rank" / "attempt_1"
+    out.mkdir(parents=True)
+    frames = {"ranked_signals": "symbol_id,exchange,composite_score\nRELIANCE,NSE,90\n"}
+    if with_universe:
+        frames["ranked_universe"] = frames["ranked_signals"] + "INFY,NSE,40\n"
+    for name, text in frames.items():
+        path = out / f"{name}.csv"
+        path.write_text(text)
+        registry.record_artifact(run_id, "rank", 1, StageArtifact.from_file(name, path, attempt_number=1))
+    registry.finish_stage(sid, "completed")
+    # record_artifact promotes only primary artifacts; match the live control plane.
+    with registry._writer() as conn:
+        conn.execute("UPDATE pipeline_artifact SET lifecycle_status = 'promoted' WHERE run_id = ?", [run_id])
+    registry.update_run(run_id, status="completed", finished=True)
+    _price_db(tmp_path).rename(tmp_path / "data" / "ohlcv.duckdb")
+
+    run_backfill(project_root=tmp_path)
+
+    with open_research_db(project_root=tmp_path) as conn:
+        rows = conn.execute(
+            "SELECT symbol_id, rank_position, source_artifact_path FROM rank_cohort_performance ORDER BY rank_position"
+        ).fetchall()
+    assert [(r[0], r[1]) for r in rows] == ([("RELIANCE", 1), ("INFY", 2)] if with_universe else [("RELIANCE", 1)])
+    expected = "ranked_universe.csv" if with_universe else "ranked_signals.csv"
+    assert all(r[2].endswith(expected) for r in rows)
