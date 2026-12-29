@@ -96,6 +96,7 @@ class PublishStage:
         "google_sheets_daily_review_pilot": "publish_optional",
         "google_sheets_today": "publish_optional",
         "google_sheets_watchlist": "publish_optional",
+        "google_sheets_momentum_watchlists": "publish_optional",
         "google_sheets_breakout_pattern_review": "publish_optional",
         "google_sheets_publish_log": "publish_optional",
         "quantstats_dashboard_tearsheet": "publish_of_record",
@@ -835,6 +836,7 @@ class PublishStage:
             "google_sheets_portfolio": self._publish_portfolio,
             "google_sheets_today": self._publish_today,
             "google_sheets_watchlist": self._publish_watchlist,
+            "google_sheets_momentum_watchlists": self._publish_momentum_watchlists,
             "google_sheets_dashboard": self._publish_dashboard_payload,
             "telegram_summary": self._publish_telegram_summary,
         }
@@ -909,6 +911,12 @@ class PublishStage:
         from ai_trading_system.domains.publish.channels.today import publish_today
 
         return publish_today(datasets["today_page"])
+
+    def _publish_momentum_watchlists(self, context, rank_artifact, datasets):
+        from ai_trading_system.domains.publish.channels.momentum_watchlists import run
+
+        return run(as_of=context.run_date, project_root=context.project_root,
+                   data_domain=context.params.get("data_domain", "operational"))
 
     def _publish_breakout_pattern_review(self, context, rank_artifact, datasets):
         from ai_trading_system.domains.publish.channels.google_sheets import publish_breakout_pattern_review

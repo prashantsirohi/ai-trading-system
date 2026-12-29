@@ -62,6 +62,7 @@ OPERATOR_TAB_ORDER = [
     "07_Sectors",
     "08_Industries_Top15",
     "10_Universe",
+    "11_Momentum_Watch",
 ]
 
 
