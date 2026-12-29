@@ -308,31 +308,40 @@ def run_backfill(
         enriched = enriched.assign(**missing_cols)
     enriched = enriched[schema_cols]
 
-    # DELETE + INSERT keyed by run_date for idempotency. Bulk-load via
-    # DuckDB's pandas registration.
+    # Only rows that differ from the stored ones are archived and rewritten; the
+    # stage reruns every date nightly, so replacing whole dates would copy the
+    # entire table into history each time. Bulk-load via DuckDB's pandas
+    # registration.
     dates_to_replace = sorted(enriched["run_date"].astype(str).unique())
+    cols = ", ".join(schema_cols)
+    keys = "(run_date, symbol_id, exchange)"
+    unchanged_keys = "(SELECT run_date, symbol_id, exchange FROM unchanged_rows)"
     with open_research_db(project_root=project_root) as con:
         con.execute("BEGIN TRANSACTION")
         con.execute("CREATE TABLE IF NOT EXISTS rank_cohort_performance_history AS SELECT *, CURRENT_TIMESTAMP AS archived_at FROM rank_cohort_performance WHERE FALSE")
+        con.register("incoming_frame", enriched)
+        # Cast to the table's column types before comparing. Match by column
+        # name, not position — on-disk column order drifts with ADD COLUMN.
+        con.execute("CREATE TEMP TABLE incoming_rows AS SELECT * FROM rank_cohort_performance WHERE FALSE")
+        con.execute("INSERT INTO incoming_rows BY NAME SELECT * FROM incoming_frame")
+        con.execute(
+            f"CREATE TEMP TABLE unchanged_rows AS SELECT {cols} FROM incoming_rows "
+            f"INTERSECT SELECT {cols} FROM rank_cohort_performance"
+        )
         if dates_to_replace:
             placeholders = ",".join("?" for _ in dates_to_replace)
+            stale = f"CAST(run_date AS VARCHAR) IN ({placeholders}) AND {keys} NOT IN {unchanged_keys}"
             con.execute(
-                f"INSERT INTO rank_cohort_performance_history BY NAME SELECT *, CURRENT_TIMESTAMP AS archived_at FROM rank_cohort_performance WHERE CAST(run_date AS VARCHAR) IN ({placeholders})",
+                f"INSERT INTO rank_cohort_performance_history BY NAME SELECT *, CURRENT_TIMESTAMP AS archived_at FROM rank_cohort_performance WHERE {stale}",
                 list(dates_to_replace),
             )
-            con.execute(
-                f"DELETE FROM rank_cohort_performance WHERE CAST(run_date AS VARCHAR) IN ({placeholders})",
-                list(dates_to_replace),
-            )
-        con.register("incoming_rows", enriched)
-        # Match by column name, not position — protects against on-disk column
-        # order drift when ADD COLUMN appends to the end (e.g. factor_above_200dma
-        # is at position 26 on older DBs but appears mid-list in schema_cols).
+            con.execute(f"DELETE FROM rank_cohort_performance WHERE {stale}", list(dates_to_replace))
         con.execute(
             "INSERT INTO rank_cohort_performance BY NAME "
-            "SELECT *, CURRENT_TIMESTAMP AS inserted_at FROM incoming_rows"
+            f"SELECT {cols}, CURRENT_TIMESTAMP AS inserted_at FROM incoming_rows "
+            f"WHERE {keys} NOT IN {unchanged_keys}"
         )
-        con.unregister("incoming_rows")
+        con.unregister("incoming_frame")
         con.execute("COMMIT")
         total = con.execute("SELECT COUNT(*) FROM rank_cohort_performance").fetchone()[0]
 

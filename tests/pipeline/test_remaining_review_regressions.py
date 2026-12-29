@@ -183,10 +183,19 @@ def test_performance_backfill_persists_lineage_policy_and_archives_replaced_rows
         assert json.loads(row[2])["publish"]["attempt"] == 2
         assert row[3] == "adjusted_exchange_sessions_v1"
         assert row[4] == run_id
+        first_inserted = conn.execute("SELECT inserted_at FROM rank_cohort_performance").fetchone()[0]
+    # An identical rerun must not rewrite or archive anything.
     run_backfill(project_root=tmp_path)
     with open_research_db(project_root=tmp_path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM rank_cohort_performance").fetchone()[0] == 1
-        assert conn.execute("SELECT COUNT(*) FROM rank_cohort_performance_history").fetchone()[0] == 1
+        assert conn.execute("SELECT inserted_at FROM rank_cohort_performance").fetchall() == [(first_inserted,)]
+        assert conn.execute("SELECT COUNT(*) FROM rank_cohort_performance_history").fetchone()[0] == 0
+        # A changed row and a row no longer in the source are both archived.
+        conn.execute("UPDATE rank_cohort_performance SET composite_score = 1")
+        conn.execute("INSERT INTO rank_cohort_performance (run_date, symbol_id, exchange) VALUES ('2026-05-01', 'GONE', 'NSE')")
+    run_backfill(project_root=tmp_path)
+    with open_research_db(project_root=tmp_path) as conn:
+        assert conn.execute("SELECT symbol_id, composite_score FROM rank_cohort_performance").fetchall() == [("RELIANCE", 90.0)]
+        assert conn.execute("SELECT symbol_id, composite_score FROM rank_cohort_performance_history ORDER BY symbol_id").fetchall() == [("GONE", None), ("RELIANCE", 1.0)]
         conn.execute("UPDATE rank_cohort_performance SET return_policy_version = NULL")
         assert conn.execute("SELECT COUNT(*) FROM rank_cohort_performance_trusted").fetchone()[0] == 0
 

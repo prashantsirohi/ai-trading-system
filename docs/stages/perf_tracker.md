@@ -63,9 +63,10 @@ initialization adds nullable `return_policy_version` and `source_lineage_json`.
 The trusted view requires the current return policy plus existing quality and
 anomaly checks. Legacy rows remain in the raw table and are excluded, not silently
 relabeled. Both backfill paths archive replaced rows to
-`rank_cohort_performance_history` with `archived_at`, then replace the selected
-date cohorts in one transaction. Current row counts remain idempotent; the
-archive retains each replacement's prior evidence.
+`rank_cohort_performance_history` with `archived_at` and replace them in one
+transaction. The operational backfill archives and rewrites only rows that
+differ (or left the cohort), so unchanged rows keep their `inserted_at`; the
+historical backfill replaces whole date cohorts.
 
 ## Output artifacts
 
