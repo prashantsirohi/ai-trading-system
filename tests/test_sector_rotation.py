@@ -499,3 +499,15 @@ def test_rotation_history_exports_keep_only_the_last_260_sessions():
     assert kept["date"].min() == dates[-260] and kept["date"].max() == dates[-1]
     assert len(kept) == 520  # every group keeps its rows for those sessions
     assert _last_sessions(frame.iloc[0:0]).empty
+
+
+def test_load_ohlcv_catalog_prefers_the_split_adjusted_close(tmp_path: Path) -> None:
+    db = tmp_path / "split.duckdb"
+    conn = duckdb.connect(str(db))
+    conn.execute("CREATE TABLE _catalog (symbol_id TEXT, exchange TEXT, timestamp TIMESTAMP, close DOUBLE, adjusted_close DOUBLE)")
+    conn.execute(
+        "INSERT INTO _catalog VALUES ('BOSCH','NSE','2026-12-22',54000,2700), ('BOSCH','NSE','2026-12-23',2750,NULL)"
+    )
+    conn.close()
+
+    assert load_ohlcv_catalog(db, run_date="2026-12-23")["close"].tolist() == [2700.0, 2750.0]

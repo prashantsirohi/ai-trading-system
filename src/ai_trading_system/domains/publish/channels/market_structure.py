@@ -16,6 +16,7 @@ from typing import Any
 import duckdb
 import pandas as pd
 
+from ai_trading_system.analytics.sector_rotation.compute import compute_latest_sector_rotation
 from ai_trading_system.domains.features.taxonomy import load_symbol_taxonomy
 from ai_trading_system.domains.features.universe_valuation import with_cycle_fields
 from ai_trading_system.domains.publish.channels.google_sheets import OPERATOR_TAB_ORDER
@@ -30,6 +31,17 @@ TOP_INDUSTRIES = 15
 VALUATION_UNIVERSE = "UNIV_TOP1000_MCAP"
 RETURN_WINDOWS = {"1D %": 1, "1W %": 5, "1M %": 21, "3M %": 63, "1Y %": 252}
 HISTORY_SESSIONS = 60
+
+CHART_ROWS = 24
+QUADRANT_GUIDE = pd.DataFrame(
+    [
+        ("Leading", "Above 100", "Above 100", "Leadership with positive momentum"),
+        ("Weakening", "Above 100", "Below 100", "Leadership losing momentum"),
+        ("Improving", "Below 100", "Above 100", "Early rotation candidate"),
+        ("Lagging", "Below 100", "Below 100", "Avoid until strength improves"),
+    ],
+    columns=["Quadrant", "Relative Strength", "Momentum", "Operator Read"],
+)
 
 Section = tuple[str, pd.DataFrame]
 
@@ -64,7 +76,20 @@ def _date(value: Any) -> str:
     return "" if value is None or pd.isna(value) else str(value)[:10]
 
 
-def build_sector_tab(ohlcv_db: Path) -> tuple[str, list[Section]] | None:
+def _sector_rotation(ohlcv_db: Path, master_db: Path, as_of: Any) -> pd.DataFrame:
+    latest = compute_latest_sector_rotation(ohlcv_db_path=ohlcv_db, master_db_path=master_db, run_date=_date(as_of))
+    return pd.DataFrame(
+        {
+            "Sector": latest["rotation_group_name"],
+            "Quadrant": latest["quadrant"],
+            "RS Ratio": pd.to_numeric(latest["rs_ratio"]).round(2),
+            "RS Momentum": pd.to_numeric(latest["rs_momentum"]).round(2),
+            "Alpha 20D %": (pd.to_numeric(latest["alpha_20d"]) * 100.0).round(2),
+        }
+    )
+
+
+def build_sector_tab(ohlcv_db: Path, master_db: Path) -> tuple[str, list[Section]] | None:
     valuation = _query(
         ohlcv_db,
         "SELECT * FROM sector_valuation_daily WHERE universe_id = ? ORDER BY sector_name, date",
@@ -117,9 +142,20 @@ def build_sector_tab(ohlcv_db: Path) -> tuple[str, list[Section]] | None:
                 "Data Flag": latest.get("quality_flag"),
             }
         )
-    frame = pd.DataFrame(rows).sort_values(["Sector RS", "Mcap Cr"], ascending=False, na_position="last")
+    frame = pd.DataFrame(rows)
+    rotation = _sector_rotation(ohlcv_db, master_db, as_of)
+    if not rotation.empty:
+        # Outer join: a sector known to only one source still gets a row.
+        frame = frame.merge(rotation, on="Sector", how="outer")
+        lead = ["Sector", "Sector RS", *rotation.columns[1:]]
+        frame = frame[lead + [column for column in frame.columns if column not in lead]]
+        frame["Stocks"] = frame["Stocks"].astype("Int64")
+    frame = frame.sort_values(["Sector RS", "Mcap Cr"], ascending=False, na_position="last")
     title = f"Sectors — {_date(as_of)} — {VALUATION_UNIVERSE}"
-    return title, [("SECTOR VALUATION AND STRENGTH", frame)]
+    sections = [("SECTOR VALUATION AND STRENGTH", frame)]
+    if not rotation.empty:
+        sections.append(("QUADRANT GUIDE", QUADRANT_GUIDE))
+    return title, sections
 
 
 def build_industry_tab(
@@ -339,6 +375,56 @@ def _publish_tab(manager: GoogleSheetsManager, name: str, title: str, sections: 
     return len(grid)
 
 
+def _add_rotation_chart(manager: GoogleSheetsManager, title: str, sections: list[Section]) -> None:
+    """Replace the tab's charts with an RS Ratio vs RS Momentum scatter below the tables."""
+    frame = sections[0][1]
+    if "RS Ratio" not in frame.columns:
+        return
+    grid, _, header_rows = build_grid(title, sections)
+    sheet = manager.get_worksheet(SECTOR_SHEET)
+    sheet_id = int(sheet.id)
+    manager._execute_with_backoff(
+        lambda: sheet.resize(rows=max(sheet.row_count, len(grid) + CHART_ROWS), cols=sheet.col_count),
+        is_write=True,
+    )
+
+    def source(column: str) -> dict[str, Any]:
+        index = list(frame.columns).index(column)
+        return {"sourceRange": {"sources": [{
+            "sheetId": sheet_id,
+            "startRowIndex": header_rows[0], "endRowIndex": header_rows[0] + 1 + len(frame),
+            "startColumnIndex": index, "endColumnIndex": index + 1,
+        }]}}
+
+    requests: list[dict[str, Any]] = [
+        {"deleteEmbeddedObject": {"objectId": chart["chartId"]}}
+        for tab in manager.fetch_sheet_metadata().get("sheets", [])
+        if tab.get("properties", {}).get("sheetId") == sheet_id
+        for chart in tab.get("charts", [])
+    ]
+    requests.append({"addChart": {"chart": {
+        "spec": {
+            "title": "Sector Rotation: Relative Strength vs Momentum",
+            "basicChart": {
+                "chartType": "SCATTER",
+                "legendPosition": "NO_LEGEND",
+                "headerCount": 1,
+                "axis": [
+                    {"position": "BOTTOM_AXIS", "title": "RS Ratio"},
+                    {"position": "LEFT_AXIS", "title": "RS Momentum"},
+                ],
+                "domains": [{"domain": source("RS Ratio")}],
+                "series": [{"series": source("RS Momentum"), "targetAxis": "LEFT_AXIS"}],
+            },
+        },
+        "position": {"overlayPosition": {
+            "anchorCell": {"sheetId": sheet_id, "rowIndex": len(grid) + 1, "columnIndex": 0},
+            "widthPixels": 900, "heightPixels": 430,
+        }},
+    }}})
+    manager.batch_update({"requests": requests})
+
+
 def run(
     *,
     local_publish: bool = False,
@@ -347,7 +433,7 @@ def run(
 ) -> dict[str, Any]:
     paths = get_domain_paths(project_root=project_root, data_domain=data_domain)
     tabs = {
-        SECTOR_SHEET: build_sector_tab(paths.ohlcv_db_path),
+        SECTOR_SHEET: build_sector_tab(paths.ohlcv_db_path, paths.master_db_path),
         INDUSTRY_SHEET: build_industry_tab(paths.ohlcv_db_path, paths.master_db_path, paths.feature_store_dir),
         UNIVERSE_SHEET: build_universe_tab(paths.ohlcv_db_path, paths.root_dir / "fundamentals.duckdb"),
     }
@@ -369,6 +455,8 @@ def run(
         raise RuntimeError(f"Could not authenticate workbook: {manager.last_error}")
     for name, (title, sections) in built.items():
         result["rows"][name] = _publish_tab(manager, name, title, sections)
+        if name == SECTOR_SHEET:
+            _add_rotation_chart(manager, title, sections)
     manager.reorder_worksheets(OPERATOR_TAB_ORDER)
     return result
 

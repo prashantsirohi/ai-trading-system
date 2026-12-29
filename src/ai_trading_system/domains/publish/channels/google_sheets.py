@@ -56,7 +56,6 @@ OPERATOR_TAB_ORDER = [
     "00_Today",
     WATCHLIST_CURRENT_SHEET,
     PORTFOLIO_SHEET,
-    "04_Sector_Leadership",
     "05_Market_Breadth",
     PATTERN_RANKING_SHEET,
     "07_Sectors",

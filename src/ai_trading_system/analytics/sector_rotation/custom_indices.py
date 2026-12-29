@@ -67,6 +67,9 @@ def load_ohlcv_catalog(
             f'CAST("{date_col}" AS DATE) AS date',
             f'CAST("{close_col}" AS DOUBLE) AS close',
         ]
+        if "adjusted_close" in columns:
+            # Raw closes turn every split or bonus into a fake crash in the group index.
+            select_parts[-1] = f'CAST(COALESCE(adjusted_close, "{close_col}") AS DOUBLE) AS close'
         if volume_col:
             select_parts.append(f'CAST("{volume_col}" AS DOUBLE) AS volume')
         else:

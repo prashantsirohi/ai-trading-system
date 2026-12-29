@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 import re
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable
@@ -10,10 +9,6 @@ from typing import Any, Callable, Dict, Iterable
 import pandas as pd
 
 from ai_trading_system.domains.publish.channels.google_sheets import GoogleSheetsManager, OPERATOR_TAB_ORDER
-from ai_trading_system.domains.publish.decision_bundle import (
-    PublishDecisionBundle,
-    build_publish_decision_bundle,
-)
 from ai_trading_system.platform.logging.logger import logger
 from ai_trading_system.ui.execution_api.services.readmodels.market_breadth import (
     load_operational_breadth_frame,
@@ -36,12 +31,11 @@ STAGE1_CURRENT_SHEET = "Stage1 Current"
 STAGE1_CHANGES_SHEET = "Stage1 Changes"
 STAGE1_ACTION_QUEUE_SHEET = "Stage1 Action Queue"
 STAGE1_EXITS_SHEET = "Stage1 Exits"
-DATA_SECTOR_HISTORY_SHEET = "_DATA_SECTOR_HISTORY"
 VISIBLE_SHEET_MAX_ROWS = 60
 VISIBLE_SHEET_MAX_COLS = 14
-DATA_SECTOR_HISTORY_MAX_ROWS = 500
 RETIRED_OPERATOR_TABS = [
     "00_Decision",
+    SECTOR_LEADERSHIP_SHEET,
     DAILY_REPORT_SHEET,
     DIAGNOSTICS_SHEET,
     MODEL_FEEDBACK_SHEET,
@@ -429,27 +423,6 @@ def _grid_layout_requests(
 
 
 
-def _write_hidden_data_sheet(
-    manager: GoogleSheetsManager,
-    sheet_name: str,
-    frame: pd.DataFrame,
-    *,
-    max_rows: int,
-    max_cols: int,
-) -> Any | None:
-    safe = frame.copy() if isinstance(frame, pd.DataFrame) else pd.DataFrame()
-    safe = safe.iloc[:max_rows, :max_cols]
-    if hasattr(manager, "write_hidden_data_sheet"):
-        if not manager.write_hidden_data_sheet(sheet_name, safe, max_rows=max_rows, max_cols=max_cols):
-            return None
-        return manager.get_worksheet(sheet_name)
-    worksheet = manager.get_or_create_sheet(sheet_name, rows=max_rows + 5, cols=max_cols)
-    if worksheet is None:
-        return None
-    manager.write_dataframe(safe.fillna(""), sheet_name, include_header=True, clear_sheet=True)
-    return worksheet
-
-
 def _write_table_sheet(
     *,
     manager: GoogleSheetsManager,
@@ -577,207 +550,6 @@ def _market_breadth_snapshot_frame(breadth: pd.DataFrame) -> pd.DataFrame:
 
 
 
-def _sector_rotation_frame(frame: pd.DataFrame) -> pd.DataFrame:
-    columns = ["date", "industry", "rs_ratio", "rs_momentum", "quadrant", "alpha_20d"]
-    if frame is None or frame.empty:
-        return pd.DataFrame(columns=columns)
-    out = pd.DataFrame(
-        {
-            "date": frame.get("date", ""),
-            "industry": frame.get("industry", frame.get("Sector", frame.get("sector", ""))),
-            "rs_ratio": pd.to_numeric(frame.get("rs_ratio", frame.get("RS", "")), errors="coerce"),
-            "rs_momentum": pd.to_numeric(frame.get("rs_momentum", frame.get("Momentum", "")), errors="coerce"),
-            "quadrant": frame.get("quadrant", frame.get("Quadrant", "")),
-            "alpha_20d": pd.to_numeric(frame.get("alpha_20d", pd.Series(pd.NA, index=frame.index)), errors="coerce"),
-        }
-    )
-    out = out.dropna(subset=["rs_ratio", "rs_momentum"]).copy()
-    if "date" in out.columns:
-        out.loc[:, "date"] = pd.to_datetime(out["date"], errors="coerce").dt.strftime("%Y-%m-%d")
-        out = out.sort_values(["date", "industry"], ascending=[False, True], na_position="last", kind="stable")
-    return out[columns].reset_index(drop=True)
-
-
-def _sector_rotation_latest(frame: pd.DataFrame) -> pd.DataFrame:
-    columns = ["Industry", "RS Ratio", "RS Momentum", "Quadrant", "Alpha20D"]
-    if frame.empty:
-        return pd.DataFrame(columns=columns)
-    source = _sector_rotation_latest_points(frame)
-    out = pd.DataFrame(
-        {
-            "Industry": source.get("industry", ""),
-            "RS Ratio": pd.to_numeric(source.get("rs_ratio", ""), errors="coerce").round(2),
-            "RS Momentum": pd.to_numeric(source.get("rs_momentum", ""), errors="coerce").round(2),
-            "Quadrant": source.get("quadrant", ""),
-            "Alpha20D": pd.to_numeric(source.get("alpha_20d", ""), errors="coerce").round(3),
-        }
-    )
-    return (
-        out.sort_values(["Quadrant", "RS Ratio"], ascending=[True, False], na_position="last", kind="stable")
-        .head(25)
-        .reset_index(drop=True)
-    )
-
-
-def _sector_rotation_latest_points(frame: pd.DataFrame) -> pd.DataFrame:
-    if frame.empty:
-        return frame.copy()
-    source = frame.copy()
-    if "industry" not in source.columns:
-        return source
-    source.loc[:, "_industry_key"] = source["industry"].fillna("").astype(str).str.strip().str.casefold()
-    source = source.loc[source["_industry_key"].ne("")].copy()
-    if source.empty:
-        return source.drop(columns=["_industry_key"], errors="ignore")
-    if "date" in source.columns:
-        source.loc[:, "_date_sort"] = pd.to_datetime(source["date"], errors="coerce")
-        source = source.sort_values(["_date_sort", "industry"], ascending=[False, True], na_position="last", kind="stable")
-    source = source.drop_duplicates("_industry_key", keep="first")
-    return source.drop(columns=["_industry_key", "_date_sort"], errors="ignore").reset_index(drop=True)
-
-
-
-
-def _sector_quadrant_guide_frame() -> pd.DataFrame:
-    return pd.DataFrame(
-        [
-            {"Quadrant": "Leading", "Relative Strength": "Above 100", "Momentum": "Above 100", "Operator Read": "Leadership with positive momentum"},
-            {"Quadrant": "Weakening", "Relative Strength": "Above 100", "Momentum": "Below 100", "Operator Read": "Leadership losing momentum"},
-            {"Quadrant": "Improving", "Relative Strength": "Below 100", "Momentum": "Above 100", "Operator Read": "Early rotation candidate"},
-            {"Quadrant": "Lagging", "Relative Strength": "Below 100", "Momentum": "Below 100", "Operator Read": "Avoid until strength improves"},
-        ]
-    )
-
-
-def _sector_rotation_chart_requests(
-    *,
-    manager: GoogleSheetsManager,
-    visible_worksheet: Any,
-    data_worksheet: Any | None,
-    rotation_frame: pd.DataFrame,
-) -> list[dict[str, Any]]:
-    if data_worksheet is None or rotation_frame.empty:
-        return []
-    latest = _sector_rotation_latest(rotation_frame)
-    if latest.empty:
-        return []
-    visible_sheet_id = int(visible_worksheet.id)
-    data_sheet_id = int(data_worksheet.id)
-    latest_date = rotation_frame["date"].dropna().max() if "date" in rotation_frame.columns else None
-    latest_rows = _sector_rotation_latest_points(rotation_frame)
-    latest_rows = latest_rows.head(60)
-    start_idx = 0
-    end_idx = min(len(latest_rows) + 1, DATA_SECTOR_HISTORY_MAX_ROWS + 1)
-    return _existing_chart_delete_requests(manager, visible_sheet_id) + [
-        {
-            "addChart": {
-                "chart": {
-                    "spec": {
-                        "title": "Sector Rotation: Relative Strength vs Momentum",
-                        "subtitle": f"Latest sector points{f' as of {latest_date}' if latest_date else ''}",
-                        "basicChart": {
-                            "chartType": "SCATTER",
-                            "legendPosition": "NO_LEGEND",
-                            "headerCount": 1,
-                            "axis": [
-                                {"position": "BOTTOM_AXIS", "title": "Relative Strength / RS Ratio"},
-                                {"position": "LEFT_AXIS", "title": "Momentum / RS Momentum"},
-                            ],
-                            "domains": [{"domain": _chart_range(data_sheet_id, start_idx, end_idx, 2)}],
-                            "series": [_chart_series(data_sheet_id, start_idx, end_idx, 3)],
-                        },
-                    },
-                    "position": {
-                        "overlayPosition": {
-                            "anchorCell": {"sheetId": visible_sheet_id, "rowIndex": 8, "columnIndex": 0},
-                            "offsetXPixels": 8,
-                            "offsetYPixels": 8,
-                            "widthPixels": 900,
-                            "heightPixels": 430,
-                        }
-                    },
-                }
-            }
-        }
-    ]
-
-
-def _minimal_sector_frame(df: pd.DataFrame) -> pd.DataFrame:
-    if df is None or df.empty:
-        return pd.DataFrame(columns=["Sector", "Rank", "RS", "Momentum", "Quadrant"])
-    out = pd.DataFrame(
-        {
-            "Sector": df.get("Sector", df.get("sector", "")),
-            "Rank": df.get("RS_rank", df.get("rank", "")),
-            "RS": df.get("RS", df.get("rs", "")),
-            "Momentum": df.get("Momentum", df.get("momentum", "")),
-            "Quadrant": df.get("Quadrant", df.get("quadrant", df.get("state", ""))),
-        }
-    )
-    out = _to_numeric(out, ["Rank"], 0)
-    out = _to_numeric(out, ["RS", "Momentum"], 2)
-    out = out.sort_values(["Rank", "RS"], ascending=[True, False], na_position="last")
-    return out.reset_index(drop=True).copy()
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def _load_operational_breadth(project_root: Path) -> pd.DataFrame:
     breadth_df = load_operational_breadth_frame(project_root)
     if breadth_df.empty:
@@ -857,50 +629,6 @@ def _load_operational_breadth(project_root: Path) -> pd.DataFrame:
     ].reset_index(drop=True)
 
 
-def _chart_range(sheet_id: int, start_idx: int, end_idx: int, column: int) -> dict[str, Any]:
-    return {
-        "sourceRange": {
-            "sources": [
-                {
-                    "sheetId": sheet_id,
-                    "startRowIndex": start_idx,
-                    "endRowIndex": end_idx,
-                    "startColumnIndex": column,
-                    "endColumnIndex": column + 1,
-                }
-            ]
-        }
-    }
-
-
-def _chart_series(sheet_id: int, start_idx: int, end_idx: int, column: int, axis: str = "LEFT_AXIS") -> dict[str, Any]:
-    return {
-        "series": _chart_range(sheet_id, start_idx, end_idx, column),
-        "targetAxis": axis,
-    }
-
-
-def _existing_chart_delete_requests(manager: GoogleSheetsManager, sheet_id: int) -> list[dict[str, Any]]:
-    if manager.spreadsheet is None:
-        return []
-    try:
-        metadata = manager.fetch_sheet_metadata() if hasattr(manager, "fetch_sheet_metadata") else {}
-    except Exception:
-        return []
-    requests: list[dict[str, Any]] = []
-    for sheet in metadata.get("sheets", []):
-        properties = sheet.get("properties", {})
-        if int(properties.get("sheetId", -1)) != int(sheet_id):
-            continue
-        for chart in sheet.get("charts", []):
-            chart_id = chart.get("chartId")
-            if chart_id is not None:
-                requests.append({"deleteEmbeddedObject": {"objectId": chart_id}})
-    return requests
-
-
-
-
 def _retire_operator_tabs(manager: GoogleSheetsManager) -> dict[str, Any]:
     """Hide tabs this workbook no longer writes. Nothing is ever deleted."""
     cleanup: dict[str, Any] = {}
@@ -918,56 +646,12 @@ def publish_dashboard_payload(
     payload: Dict[str, Any],
     *,
     project_root: str | Path | None = None,
-    run_date: str | None = None,
-    sector_df: pd.DataFrame | None = None,
-    sector_rotation_df: pd.DataFrame | None = None,
-    decision_bundle: PublishDecisionBundle | None = None,
 ) -> Dict[str, Any]:
-    """Write 04_Sector_Leadership and 05_Market_Breadth, then hide retired tabs."""
+    """Write 05_Market_Breadth, then hide retired tabs."""
     manager = GoogleSheetsManager()
     if not manager.open_spreadsheet():
         message = manager.last_error or "spreadsheet unavailable"
         raise RuntimeError(f"Dashboard publish failed: {message}")
-
-    source_sector = sector_df if isinstance(sector_df, pd.DataFrame) and not sector_df.empty else _frame(payload.get("sector_dashboard", []))
-    source_sector_rotation = sector_rotation_df if isinstance(sector_rotation_df, pd.DataFrame) and not sector_rotation_df.empty else pd.DataFrame()
-    bundle = decision_bundle or build_publish_decision_bundle(
-        run_date=run_date or payload.get("summary", {}).get("run_date") or datetime.now().strftime("%Y-%m-%d"),
-        sector_dashboard=source_sector,
-    )
-
-    sector_rotation = _sector_rotation_frame(source_sector_rotation)
-    sector_hidden_frame = _sector_rotation_latest_points(sector_rotation) if not sector_rotation.empty else source_sector
-    sector_data_worksheet = _write_hidden_data_sheet(
-        manager=manager,
-        sheet_name=DATA_SECTOR_HISTORY_SHEET,
-        frame=sector_hidden_frame,
-        max_rows=DATA_SECTOR_HISTORY_MAX_ROWS,
-        max_cols=VISIBLE_SHEET_MAX_COLS,
-    )
-    sector_sections = (
-        [
-            ("SECTOR ROTATION", _sector_rotation_latest(sector_rotation)),
-            ("QUADRANT GUIDE", _sector_quadrant_guide_frame()),
-        ]
-        if not sector_rotation.empty
-        else [
-            ("SECTOR LEADERSHIP", bundle.sector_leaders),
-            ("SECTOR CONTEXT", _minimal_sector_frame(source_sector)),
-        ]
-    )
-    sector_chart_requests = _sector_rotation_chart_requests(
-        manager=manager,
-        visible_worksheet=manager.get_or_create_sheet(SECTOR_LEADERSHIP_SHEET, rows=VISIBLE_SHEET_MAX_ROWS, cols=VISIBLE_SHEET_MAX_COLS),
-        data_worksheet=sector_data_worksheet,
-        rotation_frame=sector_rotation,
-    ) if not sector_rotation.empty else []
-    _write_visible_grid_sheet(
-        manager=manager,
-        sheet_name=SECTOR_LEADERSHIP_SHEET,
-        sections=sector_sections,
-        extra_requests=sector_chart_requests,
-    )
 
     breadth = _load_operational_breadth(Path(project_root) if project_root else Path(__file__).resolve().parents[1])
     _write_table_sheet(
@@ -978,10 +662,9 @@ def publish_dashboard_payload(
 
     cleanup = _retire_operator_tabs(manager)
 
-    logger.info("Operator workbook updated: %s, %s", SECTOR_LEADERSHIP_SHEET, MARKET_BREADTH_SHEET)
+    logger.info("Operator workbook updated: %s", MARKET_BREADTH_SHEET)
     quota_meta = manager.quota_metadata() if hasattr(manager, "quota_metadata") else {}
     return {
-        "sector_sheet_name": SECTOR_LEADERSHIP_SHEET,
         "breadth_sheet_name": MARKET_BREADTH_SHEET,
         "cleanup": cleanup,
         **quota_meta,

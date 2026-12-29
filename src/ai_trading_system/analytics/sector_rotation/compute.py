@@ -106,6 +106,21 @@ def compute_sector_rotation(
     )
 
 
+def compute_latest_sector_rotation(
+    *,
+    ohlcv_db_path: str | Path,
+    master_db_path: str | Path,
+    run_date: str,
+    exchange: str = "NSE",
+) -> pd.DataFrame:
+    """Latest RRG point per sector, without the industry and stock artifacts."""
+    ohlcv = load_ohlcv_catalog(ohlcv_db_path, run_date=run_date, exchange=exchange)
+    metadata = load_symbol_metadata(master_db_path, exchange=exchange)
+    indices, _ = build_rotation_indices(attach_metadata(ohlcv, metadata), group_col="sector", group_type="sector")
+    benchmark, _ = build_benchmark_index(ohlcv, indices, metadata=metadata)
+    return _compute_rotation_rrg_latest(_compute_rotation_rrg_history(indices, benchmark))
+
+
 def build_sector_rotation_payload(
     *,
     sector_rotation: pd.DataFrame,

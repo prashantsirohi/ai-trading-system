@@ -964,10 +964,6 @@ class PublishStage:
         result = publish_dashboard_payload(
             datasets.get("dashboard_payload", {}),
             project_root=context.project_root,
-            run_date=context.run_date,
-            sector_df=datasets.get("sector_dashboard"),
-            sector_rotation_df=datasets.get("sector_rotation"),
-            decision_bundle=datasets.get("decision_bundle"),
         )
         return {
             "report_id": "dashboard_sheet",

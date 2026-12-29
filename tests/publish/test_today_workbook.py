@@ -19,14 +19,14 @@ from ai_trading_system.domains.publish.delivery_manager import PublisherDelivery
 from ai_trading_system.pipeline.contracts import StageArtifact, StageContext
 from ai_trading_system.pipeline.stages.publish import PublishStage
 
-KEPT = {"00_Today", "02_Watchlist_Current", "03_Portfolio", "04_Sector_Leadership", "05_Market_Breadth"}
+KEPT = {"00_Today", "02_Watchlist_Current", "03_Portfolio", "05_Market_Breadth"}
 USER_TABS = {
     "00_Daily_Review_Pilot": [["Symbol", "Operator note"], ["AAA", "my own note"]],
     "09_Final_Review_Pilot": [["Symbol", "Operator Decision"], ["BBB", "watch"]],
     "10_Breakout_Pattern_Review": [["Symbol", "Why"], ["CCC", "tight base"]],
 }
 OLD_TABS = [
-    "00_Decision", "01_Daily_Report", "Diagnostics", "Model_Feedback", "Stage1 Current", "investigator",
+    "00_Decision", "04_Sector_Leadership", "01_Daily_Report", "Diagnostics", "Model_Feedback", "Stage1 Current", "investigator",
     "99_Run_Log", "2026-12-18", "05_Market_Breadth", "02_Watchlist_Current",
 ]
 PORTFOLIO_VALUES = [["Symbol", "Qty"], ["HDFC", "10"]]
@@ -400,7 +400,7 @@ def _seed_workbook(book):
     return portfolio
 
 
-def test_normal_publish_leaves_exactly_five_tabs_plus_user_tabs(book, telegram, tmp_path):
+def test_normal_publish_leaves_exactly_four_tabs_plus_user_tabs(book, telegram, tmp_path):
     portfolio = _seed_workbook(book)
     before = set(book.titles())
     result = _run(_context(tmp_path, paper_book=_book()))
