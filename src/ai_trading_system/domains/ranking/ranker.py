@@ -203,13 +203,14 @@ class StockRanker:
             weekly_stage_gate_enabled=weekly_stage_gate,
         )
         scores = compute_penalty_score(scores)
-        scores.loc[:, "composite_score_adjusted"] = (
+        scores.loc[:, "composite_score_uncapped"] = (
             scores["composite_score"]
             + scores["stage2_score_bonus"]
             + scores["stage2_freshness_bonus"]
             + scores["stage2_transition_bonus"]
             - scores["penalty_score"].fillna(0.0)
-        ).clip(0.0, 100.0)
+        )
+        scores.loc[:, "composite_score_adjusted"] = scores["composite_score_uncapped"].clip(0.0, 100.0)
         scores = compute_rank_confidence(scores)
         scores = add_signal_freshness(scores)
         scores = apply_rank_stability(scores, previous_frame=previous_ranked)

@@ -1066,3 +1066,17 @@ def test_filter_ranked_scores_enforces_eligibility_only_when_requested() -> None
             top_n=1,
             eligible_only=True,
         )
+
+
+def test_names_tied_at_the_score_cap_are_ordered_by_the_uncapped_total() -> None:
+    frame = pd.DataFrame(
+        {
+            "symbol_id": ["LOW", "HIGH", "MID_B", "MID_A", "BELOW"],
+            "composite_score_adjusted": [100.0, 100.0, 100.0, 100.0, 99.0],
+            "composite_score_uncapped": [100.2, 109.0, 104.0, 104.0, 99.0],
+        }
+    )
+
+    ranked = filter_ranked_scores(frame, min_score=0.0, top_n=None)
+
+    assert list(ranked["symbol_id"]) == ["HIGH", "MID_A", "MID_B", "LOW", "BELOW"]

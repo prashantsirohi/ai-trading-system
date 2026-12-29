@@ -220,7 +220,9 @@ def filter_ranked_scores(
 ) -> pd.DataFrame:
     """Apply output ordering and score cutoffs while preserving existing semantics."""
     score_column = "composite_score_adjusted" if "composite_score_adjusted" in frame.columns else "composite_score"
-    ranked = frame.sort_values(score_column, ascending=False)
+    # The score is capped at 100, so names tied there are ordered by the uncapped total, then symbol.
+    order = [c for c in (score_column, "composite_score_uncapped", "symbol_id", "exchange") if c in frame.columns]
+    ranked = frame.sort_values(order, ascending=[c in ("symbol_id", "exchange") for c in order])
     if eligible_only and "eligible_rank" not in ranked.columns:
         raise ValueError("eligible_rank is required for eligible-only shortlist selection")
     if eligible_only:
